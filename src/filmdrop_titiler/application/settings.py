@@ -63,6 +63,15 @@ class ApiSettings(BaseSettings):
 
     # Mode for STAC-query mosaics whose request omits `mode`
     stac_query_default_mode: Literal["dynamic", "snapshot"] = "snapshot"
+    # Most items a dynamic mosaic searches for per tile, newest first. Tiles stop
+    # reading once filled, so this bounds the search response size and how many
+    # COGs a tile that never fills reads (e.g. at the edge of the data). Tiles
+    # below minzoom aren't rendered, so it must cover a minzoom tile: in Sentinel-2
+    # samples, footprints covered z8 tiles with 6-15 of the newest items.
+    stac_query_tile_max_items: int = 20
+    # Cache-Control for dynamic mosaics' tiles (including empty 204 tiles): the
+    # longest a cached tile can lag behind new items in the STAC API
+    stac_query_tile_cachecontrol: str = "public, max-age=300"
 
     # an API key required to access any endpoint, passed via the ?access_token= query parameter
     global_access_token: str | None = None

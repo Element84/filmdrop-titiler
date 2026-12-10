@@ -11,6 +11,7 @@ from cogeo_mosaic.mosaic import MosaicJSON
 from pystac_client import Client, ConformanceClasses
 from rasterio.features import bounds as geometry_bounds
 from rio_tiler.io import Reader
+from shapely.geometry import box, mapping, shape
 
 from .items import STAC_ITEM_KEY_ASSET_TYPE, item_key, slim_item
 from .models.mosaic import StacApiQueryRequestBody, TooManyResultsException
@@ -314,3 +315,51 @@ async def dynamic_mosaicjson_from_stac_api_query(
         asset_type=STAC_QUERY_ASSET_TYPE,
         layers={"default_assets": [asset_name]},
     )
+
+
+def tile_search_area(
+    req: StacApiQueryRequestBody, tile_bbox: tuple[float, float, float, float]
+) -> dict | None:
+    """The area to search for one tile, as search kwargs.
+
+    Without an ``intersects`` geometry (a ``bbox`` doesn't limit tiles), that is
+    the whole tile. Otherwise it is the query's ``intersects`` geometry clipped to the
+    tile, or None when they don't overlap. The STAC API spec does not allow
+    ``bbox`` and ``intersects`` together, so the clipped geometry is sent as
+    ``intersects``.
+    """
+    if req.intersects is None:  # only an intersects geometry limits tiles
+        return {"bbox": tile_bbox}
+
+    tile = box(*tile_bbox)
+    area = shape(req.intersects.model_dump(exclude_none=True)).intersection(tile)
+    # a Point or LineString query has no area but is still a valid filter
+    if area.is_empty:
+        return None
+    return {"intersects": mapping(area)}
+
+
+def search_tile_items(
+    req: StacApiQueryRequestBody,
+    tile_bbox: tuple[float, float, float, float],
+    max_items: int,
+) -> list[dict]:
+    """Run the stored query over one tile, newest first, keeping at most max_items."""
+    area = tile_search_area(req, tile_bbox)
+    if area is None:
+        return []
+    try:
+        search_result = Client.open(req.stac_api_root).search(
+            ids=req.ids,
+            collections=req.collections,
+            datetime=req.datetime,
+            query=req.query,
+            filter=req.filter,
+            sortby=NEWEST_FIRST,
+            max_items=max_items,
+            limit=max_items,
+            **area,
+        )
+        return list(search_result.items_as_dicts())
+    except Exception as e:
+        raise StacSearchError(f"STAC Search error: {e}") from e

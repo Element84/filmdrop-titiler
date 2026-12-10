@@ -478,6 +478,79 @@ def create_dynamic(app, **overrides) -> str:
     return created.json()["id"]
 
 
+def square(minx: float, miny: float, maxx: float, maxy: float) -> dict:
+    """A GeoJSON Polygon for an axis-aligned box."""
+    ring = [[minx, miny], [maxx, miny], [maxx, maxy], [minx, maxy], [minx, miny]]
+    return {"type": "Polygon", "coordinates": [ring]}
+
+
+def tile_path(mosaic_id: str, tile: morecantile.Tile) -> str:
+    return f"{MOSAICS}/{mosaic_id}/tiles/{tile.z}/{tile.x}/{tile.y}"
+
+
+def test_dynamic_tile_searches_the_tile_newest_first(app, stac_search):
+    search_kwargs = stac_search()
+    filters = {"collections": ["sentinel-2-l2a"], "datetime": "2026-01-01T00:00:00Z/.."}
+    # a bbox is only the starting view: the whole tile is searched
+    mosaic_id = create_dynamic(app, bbox=[0.1, 0.1, 1.0, 1.0], **filters)
+    search_kwargs.clear()
+
+    response = app.get(tile_path(mosaic_id, TILE))
+
+    assert response.status_code == 200, response.text
+    # Same pixels as a stored mosaic of the same COG: west half valid -> png
+    assert response.headers["content-type"] == "image/png"
+    tile_bounds = morecantile.tms.get("WebMercatorQuad").bounds(TILE)
+    assert search_kwargs["bbox"] == pytest.approx(tuple(tile_bounds))
+    assert search_kwargs["sortby"] == "-properties.datetime"
+    assert search_kwargs["max_items"] == 20
+    assert "intersects" not in search_kwargs
+    # each tile replays the query's filters
+    assert search_kwargs["collections"] == filters["collections"]
+    assert search_kwargs["datetime"] == filters["datetime"]
+
+
+def test_dynamic_tile_outside_intersects_area_skips_search(app, stac_search):
+    search_kwargs = stac_search()
+    mosaic_id = create_dynamic(app, intersects=square(0.0, 0.0, 0.35, 0.35))
+    search_kwargs.clear()
+
+    far_tile = morecantile.Tile(x=0, y=0, z=10)
+    response = app.get(tile_path(mosaic_id, far_tile))
+
+    assert response.status_code == 204
+    assert search_kwargs == {}
+
+
+def test_dynamic_tile_max_items_setting(app, monkeypatch, stac_search):
+    monkeypatch.setenv("TITILER_API_STAC_QUERY_TILE_MAX_ITEMS", "7")
+    search_kwargs = stac_search()
+    mosaic_id = create_dynamic(app)
+
+    assert app.get(tile_path(mosaic_id, TILE)).status_code == 200
+    assert search_kwargs["max_items"] == 7
+
+
+def test_dynamic_tile_search_error(app, monkeypatch, stac_search):
+    stac_search()
+    mosaic_id = create_dynamic(app)
+
+    class FailingClient:
+        @staticmethod
+        def open(url):
+            return FailingClient()
+
+        def search(self, **kwargs):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(stac_query_module, "Client", FailingClient)
+
+    response = app.get(tile_path(mosaic_id, TILE))
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Error: STAC Search error: boom"
+
+
 @pytest.mark.parametrize(
     "area, expected_bounds",
     [
@@ -507,6 +580,104 @@ def test_dynamic_tilejson_bounds_and_center(app, stac_search, area, expected_bou
     assert tilejson["center"][:2] == pytest.approx([0.2, 0.2])
     assert (tilejson["minzoom"], tilejson["maxzoom"]) == (MINZOOM, MAXZOOM)
     assert f"/mosaics/{mosaic_id}/tiles/" in tilejson["tiles"][0]
+
+
+def test_dynamic_tiles_get_dynamic_cache_header(app, stac_search):
+    stac_search()
+    mosaic_id = create_dynamic(app, bbox=[0.0, 0.0, 0.35, 0.35])
+
+    rendered = app.get(tile_path(mosaic_id, TILE))
+    empty = app.get(tile_path(mosaic_id, morecantile.Tile(x=0, y=0, z=10)))
+
+    assert rendered.status_code == 200
+    assert empty.status_code == 204
+    for response in (rendered, empty):
+        assert response.headers["cache-control"] == "public, max-age=300"
+
+
+def test_dynamic_tile_cache_header_setting(app, monkeypatch, stac_search):
+    monkeypatch.setenv("TITILER_API_STAC_QUERY_TILE_CACHECONTROL", "no-store")
+    stac_search()
+    mosaic_id = create_dynamic(app)
+
+    response = app.get(tile_path(mosaic_id, TILE))
+
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_stored_mosaic_tiles_keep_default_cache_header(app, mosaic_id):
+    response = app.get(tile_path(mosaic_id, TILE))
+
+    assert response.status_code == 200
+    # TITILER_API_CACHECONTROL from conftest's set_env
+    assert response.headers["cache-control"] == "private, max-age=3600"
+
+
+@pytest.fixture
+def count_tile_searches(monkeypatch) -> list:
+    from filmdrop_titiler.application import stac_query_backend
+
+    calls: list = []
+    original = stac_query_backend.search_tile_items
+
+    def counting(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(stac_query_backend, "search_tile_items", counting)
+    return calls
+
+
+def test_dynamic_tile_below_minzoom_is_empty_without_search(
+    app, stac_search, count_tile_searches
+):
+    stac_search()
+    mosaic_id = create_dynamic(app, intersects=square(0.0, 0.0, 0.35, 0.35))
+
+    below_minzoom = morecantile.tms.get("WebMercatorQuad").parent(TILE)[0]
+    response = app.get(tile_path(mosaic_id, below_minzoom))
+
+    assert below_minzoom.z == MINZOOM - 1
+    assert response.status_code == 204
+    assert response.headers["cache-control"] == "public, max-age=300"
+    assert count_tile_searches == []
+
+
+def test_empty_tile_is_not_compressed(app, stac_search):
+    stac_search()
+    mosaic_id = create_dynamic(app)
+    below_minzoom = morecantile.tms.get("WebMercatorQuad").parent(TILE)[0]
+
+    response = app.get(
+        tile_path(mosaic_id, below_minzoom), headers={"Accept-Encoding": "gzip"}
+    )
+
+    # a 204 must have no body; uvicorn (h11) drops the connection if it has one
+    assert response.status_code == 204
+    assert "content-encoding" not in response.headers
+    assert response.headers.get("content-length", "0") == "0"
+
+
+def test_dynamic_tile_above_maxzoom_still_renders(
+    app, stac_search, count_tile_searches
+):
+    stac_search()
+    mosaic_id = create_dynamic(app)
+
+    above_maxzoom = morecantile.tms.get("WebMercatorQuad").children(FULL_DATA_TILE)[0]
+    response = app.get(tile_path(mosaic_id, above_maxzoom))
+
+    assert above_maxzoom.z == MAXZOOM + 1
+    assert response.status_code == 200, response.text
+    assert len(count_tile_searches) == 1
+
+
+def test_snapshot_tile_below_minzoom_still_renders(app, mosaic_id):
+    below_minzoom = morecantile.tms.get("WebMercatorQuad").parent(TILE)[0]
+
+    response = app.get(tile_path(mosaic_id, below_minzoom))
+
+    assert response.status_code == 200, response.text
 
 
 def test_snapshot_bbox_limits_the_search(app, stac_search):

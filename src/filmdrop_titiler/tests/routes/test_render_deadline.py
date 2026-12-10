@@ -14,6 +14,7 @@ import pytest
 import rasterio
 from rio_tiler.io import Reader
 
+from filmdrop_titiler.application import stac_query as stac_query_module
 from filmdrop_titiler.application.render_deadline import (
     RenderDeadlineExceeded,
     deadline_from_now,
@@ -82,14 +83,70 @@ def mosaic_store(monkeypatch, tmp_path):
     monkeypatch.setenv("TITILER_API_MOSAIC_HOST", str(tmp_path))
 
 
+@pytest.fixture
+def stac_api_of(monkeypatch):
+    """Replace the STAC client with a stub whose searches return one item per COG."""
+
+    def install(cogs: list[str]) -> None:
+        b = morecantile.tms.get("WebMercatorQuad").bounds(TILE)
+        ring = [
+            [b.left, b.bottom],
+            [b.right, b.bottom],
+            [b.right, b.top],
+            [b.left, b.top],
+            [b.left, b.bottom],
+        ]
+        items = [
+            {
+                "type": "Feature",
+                "stac_version": "1.0.0",
+                "id": f"item-{i}",
+                "bbox": list(b),
+                "geometry": {"type": "Polygon", "coordinates": [ring]},
+                "properties": {"datetime": f"2026-01-{i + 1:02d}T00:00:00Z"},
+                "assets": {"visual": {"href": cog}},
+                "links": [],
+            }
+            for i, cog in enumerate(cogs)
+        ]
+
+        class FakeSearch:
+            def items_as_dicts(self):
+                return iter(items)
+
+        class FakeClient:
+            @staticmethod
+            def open(url):
+                return FakeClient()
+
+            def conforms_to(self, conformance_class):
+                return True
+
+            def search(self, **kwargs):
+                return FakeSearch()
+
+        monkeypatch.setattr(stac_query_module, "Client", FakeClient)
+
+    return install
+
+
+@pytest.mark.parametrize("mode", ["urls", "dynamic"])
 def test_render_past_its_deadline_opens_no_asset_and_times_out(
-    app, monkeypatch, mosaic_store, sparse_cogs
+    app, monkeypatch, mosaic_store, sparse_cogs, stac_api_of, mode
 ):
-    created = app.post(
-        MOSAICS,
-        json={"urls": sparse_cogs, "minzoom": TILE.z, "maxzoom": TILE.z},
-        headers={"Content-Type": "application/vnd.titiler.urls+json"},
-    )
+    if mode == "dynamic":
+        stac_api_of(sparse_cogs)
+        created = app.post(
+            MOSAICS,
+            json={"stac_api_root": "https://stac.example.com", "mode": "dynamic"},
+            headers={"Content-Type": "application/vnd.titiler.stac-api-query+json"},
+        )
+    else:
+        created = app.post(
+            MOSAICS,
+            json={"urls": sparse_cogs, "minzoom": TILE.z, "maxzoom": TILE.z},
+            headers={"Content-Type": "application/vnd.titiler.urls+json"},
+        )
     assert created.status_code == 201, created.text
 
     from filmdrop_titiler.application import extensions

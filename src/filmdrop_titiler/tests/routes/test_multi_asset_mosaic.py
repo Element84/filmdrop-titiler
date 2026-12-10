@@ -88,13 +88,16 @@ def stac_search(monkeypatch, tmp_path, stac_item):
         def open(_root):
             return FakeClient()
 
+        def conforms_to(self, _conformance_class):
+            return True
+
         def search(self, **_kwargs):
             return FakeSearch()
 
     monkeypatch.setattr(stac_query, "Client", FakeClient)
 
 
-def create_mosaic(app, multi_asset: bool) -> str:
+def create_mosaic(app, multi_asset: bool, mode: str = "snapshot") -> str:
     response = app.post(
         "/mosaicjson/mosaics",
         headers={"Content-Type": STAC_QUERY_TYPE},
@@ -103,6 +106,9 @@ def create_mosaic(app, multi_asset: bool) -> str:
             "collections": ["test"],
             "asset_name": "visual",
             "multi_asset": multi_asset,
+            "mode": mode,
+            # a dynamic mosaic's bounds (and so its tilejson center) come from here
+            "bbox": list(BOUNDS),
         },
     )
     assert response.status_code == 201, response.text
@@ -110,10 +116,10 @@ def create_mosaic(app, multi_asset: bool) -> str:
 
 
 def center_tile(app, mosaic_id: str) -> morecantile.Tile:
-    mosaicjson = app.get(f"/mosaicjson/mosaics/{mosaic_id}/mosaicjson").json()
-    lon, lat, _ = mosaicjson["center"]
+    tilejson = app.get(f"/mosaicjson/mosaics/{mosaic_id}/tilejson.json").json()
+    lon, lat, _ = tilejson["center"]
     tms = morecantile.tms.get("WebMercatorQuad")
-    return tms.tile(lon, lat, mosaicjson["minzoom"])
+    return tms.tile(lon, lat, tilejson["minzoom"])
 
 
 def tile_url(mosaic_id: str, tile: morecantile.Tile) -> str:
@@ -214,8 +220,9 @@ def test_item_url_mosaicjson_still_reads_items(app, stac_search, stac_item):
     assert read_npy(response.content)[0].max() == 20
 
 
-def test_multi_asset_mosaic_tile_selects_assets(app, stac_search):
-    mosaic_id = create_mosaic(app, multi_asset=True)
+@pytest.mark.parametrize("mode", ["snapshot", "dynamic"])
+def test_multi_asset_mosaic_tile_selects_assets(app, stac_search, mode):
+    mosaic_id = create_mosaic(app, multi_asset=True, mode=mode)
     tile = center_tile(app, mosaic_id)
 
     default = app.get(tile_url(mosaic_id, tile))
@@ -277,3 +284,16 @@ def test_tilejson_keeps_repeated_assets(app, stac_search):
     query = parse_qs(urlparse(response.json()["tiles"][0]).query)
     assert query["assets"] == ["red", "green", "blue"]
     assert query["tilesize"] == ["512"]
+
+
+def test_dynamic_single_asset_mosaic_rejects_assets(app, stac_search):
+    mosaic_id = create_mosaic(app, multi_asset=False, mode="dynamic")
+    tile = center_tile(app, mosaic_id)
+
+    default = app.get(tile_url(mosaic_id, tile))
+    assert default.status_code == 200, default.text
+    assert read_npy(default.content)[0].max() == 200
+
+    response = app.get(tile_url(mosaic_id, tile), params={"assets": "red"})
+    assert response.status_code == 400
+    assert "multi-asset" in response.json()["detail"]

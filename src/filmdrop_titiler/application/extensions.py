@@ -14,6 +14,7 @@ from cogeo_mosaic.mosaic import MosaicJSON
 from fastapi import Depends, Header, HTTPException, Path, Query
 from pydantic import AfterValidator
 from rio_tiler.constants import MAX_THREADS
+from rio_tiler.errors import EmptyMosaicError, NoAssetFoundError
 from rio_tiler.io import Reader, STACReader
 from rio_tiler.types import ColorMapType
 from rio_tiler.utils import Timer
@@ -23,6 +24,7 @@ from starlette.status import (
     HTTP_200_OK,
     HTTP_201_CREATED,
     HTTP_400_BAD_REQUEST,
+    HTTP_204_NO_CONTENT,
     HTTP_404_NOT_FOUND,
     HTTP_409_CONFLICT,
     HTTP_415_UNSUPPORTED_MEDIA_TYPE,
@@ -60,7 +62,7 @@ from .items import (
     read_items,
     write_items,
 )
-from .query_store import QUERY_QUADKEY, write_query
+from .query_store import QUERY_QUADKEY, read_query, write_query
 from .render_deadline import (
     RenderDeadlineExceeded,
     deadline_from_now,
@@ -74,6 +76,7 @@ from .stac_query import (
     dynamic_mosaicjson_from_stac_api_query,
     mosaicjson_from_stac_api_query,
 )
+from .stac_query_backend import StacQueryBackend
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +97,17 @@ class NewMosaic(NamedTuple):
     query: StacApiQueryRequestBody | None = None
     # set only for mosaics created from a STAC query
     mode: StacQueryMode | None = None
+
+
+class RenderedTile(NamedTuple):
+    """A rendered tile; ``content`` is None for an empty dynamic tile."""
+
+    content: bytes | None
+    assets: list
+    format: ImageType | None
+    timings: list[tuple[str, float]]
+    # read through StacQueryBackend
+    dynamic: bool
 
 
 @dataclass
@@ -118,22 +132,57 @@ class MosaicLayerParams(BidxExprParams):
     ] = None
 
 
-def configure_reader(
-    src_dst: Any, reader_params: dict, layer_params: dict, x: int, y: int, z: int
-) -> None:
-    """Point the backend at the reader matching how the mosaic was stored."""
-    mosaic_def = src_dst.mosaic_def
-    if mosaic_def.asset_type in (STAC_ITEM_KEY_ASSET_TYPE, STAC_ITEM_ASSET_TYPE):
+def check_layer_params(multi_asset: bool, layer_params: dict) -> None:
+    """Reject layer params the mosaic's kind of reader can't use."""
+    if multi_asset:
         if "indexes" in layer_params:
             raise HTTPException(
                 HTTP_400_BAD_REQUEST,
                 "Error: bidx is not supported for multi-asset mosaics, "
                 "use assets={name}|bidx={indexes}.",
             )
-        reader_options = {
-            "default_assets": (mosaic_def.layers or {}).get("default_assets"),
-            **reader_params,
-        }
+    elif used := ASSET_LAYER_PARAMS & layer_params.keys():
+        raise HTTPException(
+            HTTP_400_BAD_REQUEST,
+            f"Error: {sorted(used)} require a multi-asset mosaic.",
+        )
+
+
+def configure_reader(
+    src_dst: Any, reader_params: dict, layer_params: dict, x: int, y: int, z: int
+) -> Any:
+    """Return the backend to read the tile from, with the reader matching the mosaic.
+
+    That is ``src_dst`` itself, except for dynamic mosaics, which read from a
+    ``StacQueryBackend`` running their stored query.
+    """
+    mosaic_def = src_dst.mosaic_def
+    default_assets = (mosaic_def.layers or {}).get("default_assets")
+
+    if mosaic_def.asset_type == STAC_QUERY_ASSET_TYPE:
+        query = read_query(src_dst)
+        check_layer_params(query.multi_asset, layer_params)
+        settings = ApiSettings()
+        return StacQueryBackend(
+            src_dst.input,
+            mosaic_def=mosaic_def,
+            query=query,
+            max_items=settings.stac_query_tile_max_items,
+            reader=StoredItemSTACReader if query.multi_asset else Reader,
+            reader_options=(
+                {"default_assets": default_assets, **reader_params}
+                if query.multi_asset
+                else dict(reader_params)
+            ),
+        )
+
+    multi_asset = mosaic_def.asset_type in (
+        STAC_ITEM_KEY_ASSET_TYPE,
+        STAC_ITEM_ASSET_TYPE,
+    )
+    check_layer_params(multi_asset, layer_params)
+    if multi_asset:
+        reader_options = {"default_assets": default_assets, **reader_params}
         if mosaic_def.asset_type == STAC_ITEM_KEY_ASSET_TYPE:
             src_dst.reader = StoredItemSTACReader
             reader_options["items"] = read_items(
@@ -142,15 +191,11 @@ def configure_reader(
         else:
             src_dst.reader = STACReader
         src_dst.reader_options = reader_options
-        return
+        return src_dst
 
-    if used := ASSET_LAYER_PARAMS & layer_params.keys():
-        raise HTTPException(
-            HTTP_400_BAD_REQUEST,
-            f"Error: {sorted(used)} require a multi-asset mosaic.",
-        )
     src_dst.reader = Reader
     src_dst.reader_options = reader_params
+    return src_dst
 
 
 @dataclass
@@ -390,7 +435,7 @@ class mosaicExtension(FactoryExtension):
             reader_params: dict,
             env: dict,
             deadline: float,
-        ) -> tuple[bytes, Any, ImageType, list[tuple[str, float]]]:
+        ) -> RenderedTile:
             """Create map tile from a COG.
 
             ``deadline`` (``time.monotonic()``) is when the request times out; past
@@ -425,18 +470,35 @@ class mosaicExtension(FactoryExtension):
             colormap: ColorMapType,
             reader_params: dict,
             deadline: float,
-        ) -> tuple[bytes, Any, ImageType, list[tuple[str, float]]]:
-            timings = []
+        ) -> RenderedTile:
+            timings: list[tuple[str, float]] = []
 
             threads = int(os.getenv("MOSAIC_CONCURRENCY", MAX_THREADS))
             with (
                 Timer() as t,
                 factory.backend(mosaic_uri) as src_dst,
             ):
-                configure_reader(src_dst, reader_params, layer_params, x, y, z)
+                mosaic_def = src_dst.mosaic_def
+                if (
+                    mosaic_def.asset_type == STAC_QUERY_ASSET_TYPE
+                    and z < mosaic_def.minzoom
+                ):
+                    # Below minzoom a dynamic tile covers a large area: one search
+                    # and up to the per-tile cap of COG reads below their native
+                    # zoom, for every tile in view. Clients that ignore TileJSON's
+                    # minzoom would otherwise make the server do that work, so
+                    # answer empty without searching. Snapshot mosaics still render.
+                    # Intersects queries are included even though their area bounds
+                    # the work; exempt them if clipped mosaics need low-zoom imagery.
+                    return RenderedTile(None, [], None, timings, True)
+
+                src_dst = configure_reader(  # noqa: PLW2901
+                    src_dst, reader_params, layer_params, x, y, z
+                )
                 # wrapped here, after configure_reader has chosen the reader for
-                # this mosaic type
+                # this mosaic type (or built the dynamic backend)
                 src_dst.reader = reader_with_deadline(src_dst.reader, deadline)
+                dynamic = isinstance(src_dst, StacQueryBackend)
                 mosaic_read = t.from_start
                 timings.append(("mosaicread", round(mosaic_read * 1000, 2)))
 
@@ -450,6 +512,12 @@ class mosaicExtension(FactoryExtension):
                         **layer_params,
                         **dataset_params,
                     )
+                except (NoAssetFoundError, EmptyMosaicError):
+                    if not dynamic:
+                        raise
+                    # an empty dynamic tile may fill as new items arrive, so the
+                    # route answers it with the dynamic cache header, not the default
+                    return RenderedTile(None, [], None, timings, dynamic)
                 except RenderDeadlineExceeded:
                     # the route has already answered with a timeout error
                     logger.warning(
@@ -478,7 +546,7 @@ class mosaicExtension(FactoryExtension):
                 )
             timings.append(("format", round(t.elapsed * 1000, 2)))
 
-            return content, data.assets, format, timings
+            return RenderedTile(content, data.assets, format, timings, dynamic)
 
         # with dynamodb backend, the tiles field for this is always empty
         # https://github.com/developmentseed/cogeo-mosaic/issues/175
@@ -691,12 +759,7 @@ class mosaicExtension(FactoryExtension):
             # taken before submitting, so time queued for a worker thread counts
             deadline = deadline_from_now(timeout)
             try:
-                (
-                    content,
-                    data_assets,
-                    img_format,
-                    timings,
-                ) = await asyncio.wait_for(
+                rendered = await asyncio.wait_for(
                     asyncio.get_running_loop().run_in_executor(
                         None,  # executor
                         render_tile,  # func
@@ -723,18 +786,32 @@ class mosaicExtension(FactoryExtension):
                     HTTP_500_INTERNAL_SERVER_ERROR,
                     "Error: timeout executing rendering tile.",
                 ) from e
+            except StacQueryError as e:
+                # a dynamic mosaic's per-tile STAC search failed
+                raise HTTPException(
+                    HTTP_500_INTERNAL_SERVER_ERROR, f"Error: {e}"
+                ) from e
 
             headers: dict[str, str] = {}
+            if rendered.dynamic:
+                # dynamic tiles change as new items arrive; this bounds how stale a
+                # cached tile can be (CacheControlMiddleware keeps a header set here)
+                headers["Cache-Control"] = ApiSettings().stac_query_tile_cachecontrol
+            if rendered.content is None:
+                return Response(status_code=HTTP_204_NO_CONTENT, headers=headers)
 
             if OptionalHeader.server_timing in factory.optional_headers:
                 headers["Server-Timing"] = ", ".join(
-                    [f"{name};dur={time}" for (name, time) in timings]
+                    [f"{name};dur={time}" for (name, time) in rendered.timings]
                 )
 
             if OptionalHeader.x_assets in factory.optional_headers:
-                headers["X-Assets"] = ",".join(data_assets)
+                headers["X-Assets"] = ",".join(rendered.assets)
 
-            return Response(content, media_type=img_format.mediatype, headers=headers)
+            assert rendered.format is not None
+            return Response(
+                rendered.content, media_type=rendered.format.mediatype, headers=headers
+            )
 
         @factory.router.get(
             "/mosaics/{mosaic_id}/WMTSCapabilities.xml", response_class=XMLResponse
