@@ -4,8 +4,11 @@ Mosaics are stored with the ``file://`` backend in a per-test temp directory, an
 the STAC API is replaced by a stub, so no test touches the network or AWS.
 """
 
+import gzip
+import json
 import uuid
 
+import boto3
 import morecantile
 import numpy as np
 import pytest
@@ -73,12 +76,13 @@ def mosaic_id(app, cog) -> str:
 def stac_search(monkeypatch, cog):
     """Replace the STAC client with a stub.
 
-    Returns a function that sets which asset the stub's items contain and returns
-    the dict the stub's ``search`` kwargs are recorded in.
+    Returns a function that sets which asset the stub's items contain and whether
+    the stub declares sort support, and returns the dict the stub's ``search``
+    kwargs are recorded in.
     """
     captured: dict = {}
 
-    def install(asset_name: str = "visual") -> dict:
+    def install(asset_name: str = "visual", sort_support: bool = True) -> dict:
         bounds = morecantile.tms.get("WebMercatorQuad").bounds(TILE)
         item = {
             "type": "Feature",
@@ -111,6 +115,10 @@ def stac_search(monkeypatch, cog):
             def open(url):
                 captured["url"] = url
                 return FakeClient()
+
+            def conforms_to(self, conformance_class):
+                assert conformance_class == stac_query_module.ConformanceClasses.SORT
+                return sort_support
 
             def search(self, **kwargs):
                 captured.update(kwargs)
@@ -238,13 +246,19 @@ def test_stac_search_caps_max_items(app, stac_search, requested, expected):
     ],
     ids=["empty-api-root", "no-results", "search-error", "missing-asset"],
 )
+@pytest.mark.parametrize("mode", ["snapshot", "dynamic"])
 def test_create_from_stac_query_errors(
-    app, monkeypatch, overrides, search_result, expected_status, expected_detail
+    app, monkeypatch, mode, overrides, search_result, expected_status, expected_detail
 ):
+    """Both modes answer the same query errors the same way."""
+
     class FakeClient:
         @staticmethod
         def open(url):
             return FakeClient()
+
+        def conforms_to(self, conformance_class):
+            return True
 
         def search(self, **kwargs):
             return self
@@ -258,7 +272,7 @@ def test_create_from_stac_query_errors(
 
     response = app.post(
         MOSAICS,
-        json=stac_query(**overrides),
+        json=stac_query(mode=mode, **overrides),
         headers={"Content-Type": STAC_QUERY_JSON},
     )
 
@@ -328,3 +342,182 @@ def test_wmts_lists_one_matrix_per_mosaic_zoom(app, mosaic_id):
     assert response.status_code == 200
     assert response.text.count("<TileMatrix>") == MAXZOOM - MINZOOM + 1
     assert f"/mosaics/{mosaic_id}/tiles/{{TileMatrix}}/" in response.text
+
+
+def read_gz_json(path) -> dict:
+    with gzip.open(path, "rt") as f:
+        return json.load(f)
+
+
+def test_create_dynamic_stores_query_and_empty_mosaic(app, stac_search, tmp_path):
+    search_kwargs = stac_search()
+    filters = {
+        "collections": ["sentinel-2-l2a"],
+        "bbox": [0.0, 0.0, 0.35, 0.35],
+        "datetime": "2026-01-01T00:00:00Z/..",
+        "filter": {"op": "<", "args": [{"property": "eo:cloud_cover"}, 10]},
+    }
+
+    created = app.post(
+        MOSAICS,
+        json=stac_query(mode="dynamic", name="latest", **filters),
+        headers={"Content-Type": STAC_QUERY_JSON},
+    )
+
+    assert created.status_code == 201, created.text
+    assert created.json()["mode"] == "dynamic"
+    mosaic_id = created.json()["id"]
+
+    # The probe asks for one item, newest first, with the request's filters.
+    assert search_kwargs["sortby"] == "-properties.datetime"
+    assert search_kwargs["max_items"] == 1
+    assert search_kwargs["filter"] == filters["filter"]
+
+    # Metadata: no tiles; the bbox is only the starting view, so bounds are the
+    # world and the center is the bbox's; zooms from the probe item's COG.
+    mosaicjson = read_gz_json(tmp_path / f"{mosaic_id}.json.gz")
+    assert mosaicjson["tiles"] == {}
+    assert mosaicjson["asset_type"] == stac_query_module.STAC_QUERY_ASSET_TYPE
+    assert mosaicjson["bounds"] == [-180, -90, 180, 90]
+    assert mosaicjson["center"] == [0.175, 0.175, MINZOOM]
+    assert (mosaicjson["minzoom"], mosaicjson["maxzoom"]) == (MINZOOM, MAXZOOM)
+    assert mosaicjson["layers"] == {"default_assets": ["visual"]}
+    assert mosaicjson["name"] == "latest"
+
+    # Query: stored as a JSON string, with the resolved mode.
+    record = read_gz_json(tmp_path / f"{mosaic_id}.query.json.gz")
+    assert record["format_version"] == 1
+    query = json.loads(record["query"])
+    assert query["mode"] == "dynamic"
+    assert query["datetime"] == filters["datetime"]
+    assert query["filter"] == filters["filter"]
+
+
+@pytest.mark.parametrize(
+    "default_mode, requested_mode, expected_mode",
+    [
+        ("dynamic", None, "dynamic"),
+        ("dynamic", "snapshot", "snapshot"),
+    ],
+    ids=["setting-default", "request-overrides"],
+)
+def test_stac_query_mode_resolution(
+    app, monkeypatch, stac_search, default_mode, requested_mode, expected_mode
+):
+    if default_mode:
+        monkeypatch.setenv("TITILER_API_STAC_QUERY_DEFAULT_MODE", default_mode)
+    stac_search()
+    body = stac_query(**({"mode": requested_mode} if requested_mode else {}))
+
+    created = app.post(MOSAICS, json=body, headers={"Content-Type": STAC_QUERY_JSON})
+
+    assert created.status_code == 201, created.text
+    assert created.json()["mode"] == expected_mode
+
+
+def test_create_dynamic_rejects_api_without_sort(app, stac_search):
+    stac_search(sort_support=False)
+
+    response = app.post(
+        MOSAICS,
+        json=stac_query(mode="dynamic"),
+        headers={"Content-Type": STAC_QUERY_JSON},
+    )
+
+    assert response.status_code == 400
+    assert "does not declare sort support" in response.json()["detail"]
+
+
+def test_dynamic_marker_cannot_be_posted(app):
+    mosaicjson = {
+        "mosaicjson": "0.0.3",
+        "tiles": {},
+        "asset_type": stac_query_module.STAC_QUERY_ASSET_TYPE,
+    }
+
+    response = app.post(MOSAICS, json=mosaicjson)
+
+    assert response.status_code == 400
+
+
+def test_create_dynamic_on_dynamodb(app, monkeypatch, stac_search, dynamodb_table):
+    monkeypatch.setenv("TITILER_API_MOSAIC_BACKEND", "dynamodb://")
+    monkeypatch.setenv("TITILER_API_MOSAIC_HOST", dynamodb_table)
+    stac_search()
+
+    created = app.post(
+        MOSAICS,
+        json=stac_query(
+            mode="dynamic",
+            filter={"op": "<", "args": [{"property": "eo:cloud_cover"}, 10.5]},
+        ),
+        headers={"Content-Type": STAC_QUERY_JSON},
+    )
+
+    assert created.status_code == 201, created.text
+    mosaic_id = created.json()["id"]
+    region, table = dynamodb_table.split("/")
+    records = (
+        boto3.resource("dynamodb", region_name=region).Table(table).scan()["Items"]
+    )
+    assert sorted(r["quadkey"] for r in records if r["mosaicId"] == mosaic_id) == [
+        "-1",
+        "query",
+    ]
+
+    assert app.get(f"{MOSAICS}/{mosaic_id}").status_code == 200
+
+
+def create_dynamic(app, **overrides) -> str:
+    created = app.post(
+        MOSAICS,
+        json=stac_query(mode="dynamic", **overrides),
+        headers={"Content-Type": STAC_QUERY_JSON},
+    )
+    assert created.status_code == 201, created.text
+    return created.json()["id"]
+
+
+@pytest.mark.parametrize(
+    "area, expected_bounds",
+    [
+        ({"bbox": [0.1, 0.1, 0.3, 0.3]}, [-180, -90, 180, 90]),
+        (
+            {
+                "intersects": {
+                    "type": "Polygon",
+                    "coordinates": [
+                        [[0.1, 0.1], [0.3, 0.1], [0.3, 0.3], [0.1, 0.3], [0.1, 0.1]]
+                    ],
+                }
+            },
+            [0.1, 0.1, 0.3, 0.3],
+        ),
+    ],
+    ids=["bbox-is-only-a-view", "intersects-limits-tiles"],
+)
+def test_dynamic_tilejson_bounds_and_center(app, stac_search, area, expected_bounds):
+    stac_search()
+    mosaic_id = create_dynamic(app, **area)
+
+    tilejson = app.get(f"{MOSAICS}/{mosaic_id}/tilejson.json").json()
+
+    assert tilejson["bounds"] == expected_bounds
+    # clients open on the query's area either way
+    assert tilejson["center"][:2] == pytest.approx([0.2, 0.2])
+    assert (tilejson["minzoom"], tilejson["maxzoom"]) == (MINZOOM, MAXZOOM)
+    assert f"/mosaics/{mosaic_id}/tiles/" in tilejson["tiles"][0]
+
+
+def test_snapshot_bbox_limits_the_search(app, stac_search):
+    search_kwargs = stac_search()
+    body = stac_query(mode="snapshot", bbox=[0.1, 0.1, 0.3, 0.3])
+
+    created = app.post(MOSAICS, json=body, headers={"Content-Type": STAC_QUERY_JSON})
+
+    assert created.status_code == 201, created.text
+    # the bbox is always the search filter, and bounds come from the results
+    assert list(search_kwargs["bbox"]) == [0.1, 0.1, 0.3, 0.3]
+    tilejson = app.get(f"{MOSAICS}/{created.json()['id']}/tilejson.json").json()
+    tile_bounds = morecantile.tms.get("WebMercatorQuad").bounds(TILE)
+    assert tilejson["bounds"] == pytest.approx(list(tile_bounds))

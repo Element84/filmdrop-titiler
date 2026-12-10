@@ -8,7 +8,8 @@ import asyncio
 from functools import partial
 
 from cogeo_mosaic.mosaic import MosaicJSON
-from pystac_client import Client
+from pystac_client import Client, ConformanceClasses
+from rasterio.features import bounds as geometry_bounds
 from rio_tiler.io import Reader
 
 from .items import STAC_ITEM_KEY_ASSET_TYPE, item_key, slim_item
@@ -18,6 +19,14 @@ STAC_SEARCH_TIMEOUT_S = 30
 # todo: how much time should/can it take?
 MOSAIC_BUILD_TIMEOUT_S = 60
 
+# MosaicJSON `asset_type` marking a dynamic mosaic: no tiles, the query is stored
+# beside the metadata record (see query_store)
+STAC_QUERY_ASSET_TYPE = "application/vnd.filmdrop.stac-query"
+# Dynamic queries always search newest first, so the newest item is drawn on top
+NEWEST_FIRST = "-properties.datetime"
+DEFAULT_ASSET_NAME = "visual"
+WORLD_BOUNDS = (-180.0, -90.0, 180.0, 90.0)
+
 
 class StacQueryError(Exception):
     """A STAC query could not be turned into a mosaic."""
@@ -25,6 +34,10 @@ class StacQueryError(Exception):
 
 class InvalidStacQueryError(StacQueryError):
     """The query is invalid; the client must change it."""
+
+
+class UnsupportedStacApiError(InvalidStacQueryError):
+    """The STAC API lacks a capability the query needs."""
 
 
 class StacSearchTimeoutError(StacQueryError):
@@ -159,7 +172,7 @@ async def mosaicjson_from_stac_api_query(
                     None,
                     extract_mosaicjson_from_features,
                     features,
-                    req.asset_name if req.asset_name else "visual",
+                    req.asset_name if req.asset_name else DEFAULT_ASSET_NAME,
                     req.multi_asset,
                 ),
                 MOSAIC_BUILD_TIMEOUT_S,
@@ -184,3 +197,120 @@ async def mosaicjson_from_stac_api_query(
         raise
     except Exception as e:
         raise MosaicBuildError(str(e)) from e
+
+
+def probe_stac_query(req: StacApiQueryRequestBody) -> dict:
+    """Check the STAC API supports a dynamic query and return its newest matching item."""
+    try:
+        client = Client.open(req.stac_api_root)
+    except Exception as e:
+        raise StacSearchError(f"STAC Search error: {e}") from e
+
+    if not client.conforms_to(ConformanceClasses.SORT):
+        raise UnsupportedStacApiError(
+            f"STAC API at {req.stac_api_root} does not declare sort support "
+            "(conformance class item-search#sort), which dynamic queries need."
+        )
+
+    try:
+        search_result = client.search(
+            ids=req.ids,
+            collections=req.collections,
+            datetime=req.datetime,
+            bbox=req.bbox,
+            intersects=req.intersects,
+            query=req.query,
+            filter=req.filter,
+            sortby=NEWEST_FIRST,
+            max_items=1,
+            limit=1,
+        )
+        items = list(search_result.items_as_dicts())
+    except Exception as e:
+        raise StacSearchError(f"STAC Search error: {e}") from e
+
+    if not items:
+        raise NoStacResultsError("STAC API Search returned no results.")
+    return items[0]
+
+
+def query_bounds(req: StacApiQueryRequestBody) -> tuple[float, float, float, float]:
+    """The query's own spatial extent, never its results' extent; the world if unset."""
+    if req.bbox:
+        bbox = list(req.bbox)
+        # a 3D bbox is (minx, miny, minz, maxx, maxy, maxz)
+        if len(bbox) == 6:
+            return bbox[0], bbox[1], bbox[3], bbox[4]
+        return bbox[0], bbox[1], bbox[2], bbox[3]
+    if req.intersects:
+        return geometry_bounds(req.intersects.model_dump(exclude_none=True))
+    return WORLD_BOUNDS
+
+
+def query_center(
+    req: StacApiQueryRequestBody, minzoom: int
+) -> tuple[float, float, int]:
+    """Where clients should open: the middle of the query's area (or the world)."""
+    minx, miny, maxx, maxy = query_bounds(req)
+    return (minx + maxx) / 2, (miny + maxy) / 2, minzoom
+
+
+def asset_zoom_range(item: dict, asset_name: str) -> tuple[int, int]:
+    try:
+        with Reader(asset_href(item, asset_name)) as cog:
+            return cog.minzoom, cog.maxzoom
+    except Exception as e:
+        raise MosaicBuildError(f"Error extracting mosaic data from results: {e}") from e
+
+
+async def dynamic_mosaicjson_from_stac_api_query(
+    req: StacApiQueryRequestBody,
+) -> MosaicJSON:
+    """Validate a dynamic query and build its metadata record (a MosaicJSON with no tiles).
+
+    The caller stores ``req`` (see query_store) before this record.
+
+    Raises:
+        StacQueryError: a subclass naming what failed.
+    """
+    if not req.stac_api_root:
+        raise InvalidStacQueryError("stac_api_root field must be non-empty.")
+
+    loop = asyncio.get_running_loop()
+    try:
+        item = await asyncio.wait_for(
+            loop.run_in_executor(None, probe_stac_query, req),
+            STAC_SEARCH_TIMEOUT_S,
+        )
+    except TimeoutError as e:
+        raise StacSearchTimeoutError("timeout executing STAC API search.") from e
+
+    asset_name = req.asset_name or DEFAULT_ASSET_NAME
+    try:
+        minzoom, maxzoom = await asyncio.wait_for(
+            loop.run_in_executor(None, asset_zoom_range, item, asset_name),
+            MOSAIC_BUILD_TIMEOUT_S,
+        )
+    except TimeoutError as e:
+        raise MosaicBuildTimeoutError(
+            "timeout reading a COG asset and generating MosaicJSON definition"
+        ) from e
+
+    return MosaicJSON(
+        mosaicjson="0.0.3",
+        name=req.name,
+        description=req.description,
+        attribution=req.attribution,
+        version=req.version or "0.0.1",
+        minzoom=minzoom,
+        maxzoom=maxzoom,
+        # A ``bbox`` is only the starting view (often just the client's viewport),
+        # while an ``intersects`` geometry is a deliberate area and limits tiles to
+        # it. A client that wants tiles only inside a box sends it as an
+        # ``intersects`` polygon. Clients still open on the query's area.
+        bounds=query_bounds(req) if req.intersects is not None else WORLD_BOUNDS,
+        center=query_center(req, minzoom),
+        tiles={},
+        asset_type=STAC_QUERY_ASSET_TYPE,
+        layers={"default_assets": [asset_name]},
+    )

@@ -3,7 +3,7 @@ import logging
 import os
 import uuid
 from dataclasses import dataclass
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 from urllib.parse import urlencode
 
 import morecantile
@@ -47,6 +47,7 @@ from filmdrop_titiler.application.models.mosaic import (
     Link,
     MosaicEntity,
     StacApiQueryRequestBody,
+    StacQueryMode,
     StoreException,
     TooManyResultsException,
     UrisRequestBody,
@@ -59,6 +60,7 @@ from .items import (
     read_items,
     write_items,
 )
+from .query_store import QUERY_QUADKEY, write_query
 from .render_deadline import (
     RenderDeadlineExceeded,
     deadline_from_now,
@@ -66,8 +68,10 @@ from .render_deadline import (
 )
 from .settings import ApiSettings
 from .stac_query import (
+    STAC_QUERY_ASSET_TYPE,
     InvalidStacQueryError,
     StacQueryError,
+    dynamic_mosaicjson_from_stac_api_query,
     mosaicjson_from_stac_api_query,
 )
 
@@ -76,6 +80,20 @@ logger = logging.getLogger(__name__)
 # MosaicJSON `asset_type` marking tile entries as STAC Item URLs rather than COG hrefs
 STAC_ITEM_ASSET_TYPE = "application/geo+json"
 ASSET_LAYER_PARAMS = {"assets", "asset_as_band"}
+# asset_types only this server creates; never accepted in a posted MosaicJSON
+SERVER_ONLY_ASSET_TYPES = (STAC_ITEM_KEY_ASSET_TYPE, STAC_QUERY_ASSET_TYPE)
+
+
+class NewMosaic(NamedTuple):
+    """What POST /mosaics stores: the mosaic plus any records stored beside it."""
+
+    mosaicjson: MosaicJSON
+    # slimmed STAC Items of a multi-asset snapshot
+    items: dict[str, dict] | None = None
+    # the query of a dynamic mosaic
+    query: StacApiQueryRequestBody | None = None
+    # set only for mosaics created from a STAC query
+    mode: StacQueryMode | None = None
 
 
 @dataclass
@@ -177,6 +195,7 @@ class mosaicExtension(FactoryExtension):
             env: dict,
             overwrite: bool,
             items: dict[str, dict] | None = None,
+            query: StacApiQueryRequestBody | None = None,
         ) -> None:
             try:
                 existing = await retrieve(mosaic_id, {}, env=env)
@@ -201,6 +220,7 @@ class mosaicExtension(FactoryExtension):
                         mosaicjson,
                         overwrite,
                         items,
+                        query,
                         env,
                     ),
                     20,
@@ -218,9 +238,12 @@ class mosaicExtension(FactoryExtension):
             else:
                 return f"{settings.mosaic_backend}{settings.mosaic_host}/{mosaic_id}{settings.mosaic_format}"
 
-        def mk_mosaic_entity(mosaic_id: str, self_uri: str) -> MosaicEntity:
+        def mk_mosaic_entity(
+            mosaic_id: str, self_uri: str, mode: StacQueryMode | None = None
+        ) -> MosaicEntity:
             return MosaicEntity(
                 id=mosaic_id,
+                mode=mode,
                 links=[
                     Link(
                         rel="self", href=self_uri, type="application/json", title="Self"
@@ -254,7 +277,7 @@ class mosaicExtension(FactoryExtension):
 
         async def populate_mosaicjson(
             request: Request, content_type: str | None
-        ) -> tuple[MosaicJSON, dict[str, dict] | None]:
+        ) -> NewMosaic:
             body_json = await request.json()
             content_type = (content_type or "").split(";", 1)[0].strip().lower()
             if content_type in (
@@ -263,21 +286,32 @@ class mosaicExtension(FactoryExtension):
                 "application/vnd.titiler.mosaicjson+json",
             ):
                 mosaicjson = MosaicJSON(**body_json)
-                if mosaicjson.asset_type == STAC_ITEM_KEY_ASSET_TYPE:
+                if mosaicjson.asset_type in SERVER_ONLY_ASSET_TYPES:
                     raise HTTPException(
                         HTTP_400_BAD_REQUEST,
-                        f"Error: asset_type '{STAC_ITEM_KEY_ASSET_TYPE}' can only "
+                        f"Error: asset_type '{mosaicjson.asset_type}' can only "
                         "be created from a STAC API query.",
                     )
-                return mosaicjson, None
+                return NewMosaic(mosaicjson)
             elif content_type == "application/vnd.titiler.urls+json":
                 mosaicjson = await mosaicjson_from_urls(UrisRequestBody(**body_json))
-                return mosaicjson, None
+                return NewMosaic(mosaicjson)
             elif content_type == "application/vnd.titiler.stac-api-query+json":
+                req = StacApiQueryRequestBody(**body_json)
+                mode = req.mode or ApiSettings().stac_query_default_mode
                 try:
-                    return await mosaicjson_from_stac_api_query(
-                        StacApiQueryRequestBody(**body_json), self.default_max_items
+                    if mode == "dynamic":
+                        # store the resolved mode, not the request's possibly empty one
+                        query = req.model_copy(update={"mode": mode})
+                        return NewMosaic(
+                            await dynamic_mosaicjson_from_stac_api_query(query),
+                            query=query,
+                            mode=mode,
+                        )
+                    mosaicjson, items = await mosaicjson_from_stac_api_query(
+                        req, self.default_max_items
                     )
+                    return NewMosaic(mosaicjson, items=items, mode=mode)
                 except TooManyResultsException as e:
                     raise HTTPException(
                         HTTP_400_BAD_REQUEST,
@@ -304,12 +338,17 @@ class mosaicExtension(FactoryExtension):
             mosaicjson: MosaicJSON,
             overwrite: bool,
             items: dict[str, dict] | None,
+            query: StacApiQueryRequestBody | None,
             env: dict,
         ) -> None:
             with (
                 rasterio.Env(**env),
                 factory.backend(mosaic_uri, mosaic_def=mosaicjson) as mosaic,  # type: ignore[call-arg]
             ):
+                # before write(): the metadata record it writes is what makes the id
+                # exist, so readers never see a dynamic mosaic without its query
+                if query:
+                    write_query(mosaic, query)
                 mosaic.write(overwrite=overwrite)
                 # after write(), whose overwrite deletes every record of the mosaic
                 if items:
@@ -332,6 +371,7 @@ class mosaicExtension(FactoryExtension):
                         mosaic._fetch_dynamodb(qk)
                         for qk in mosaic._quadkeys
                         if not qk.startswith(ITEM_QUADKEY_PREFIX)
+                        and qk != QUERY_QUADKEY
                     )
                     mosaicjson.tiles = {x["quadkey"]: x["assets"] for x in keys}
                 return mosaicjson
@@ -592,12 +632,19 @@ class mosaicExtension(FactoryExtension):
         ) -> MosaicEntity:
             """Create a MosaicJSON"""
 
-            mosaicjson, items = await populate_mosaicjson(request, content_type)
+            new_mosaic = await populate_mosaicjson(request, content_type)
             mosaic_id = str(uuid.uuid4())
 
             # duplicate IDs are unlikely to exist, but handle it just to be safe
             try:
-                await store(mosaic_id, mosaicjson, env, overwrite=False, items=items)
+                await store(
+                    mosaic_id,
+                    new_mosaic.mosaicjson,
+                    env,
+                    overwrite=False,
+                    items=new_mosaic.items,
+                    query=new_mosaic.query,
+                )
             except StoreException as e:
                 raise HTTPException(
                     HTTP_409_CONFLICT, "Error: mosaic with given ID already exists"
@@ -612,7 +659,7 @@ class mosaicExtension(FactoryExtension):
 
             response.headers["Location"] = self_uri
 
-            return mk_mosaic_entity(mosaic_id, self_uri)
+            return mk_mosaic_entity(mosaic_id, self_uri, mode=new_mosaic.mode)
 
         # derived from cogeo-xyz
         @factory.router.get(

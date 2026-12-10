@@ -20,6 +20,8 @@
 
 """Titiler API settings."""
 
+from typing import Literal
+
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -58,6 +60,9 @@ class ApiSettings(BaseSettings):
     mosaic_backend: str = "file://"
     mosaic_host: str = "/tmp"
     mosaic_format: str = ".json.gz"
+
+    # Mode for STAC-query mosaics whose request omits `mode`
+    stac_query_default_mode: Literal["dynamic", "snapshot"] = "snapshot"
 
     # an API key required to access any endpoint, passed via the ?access_token= query parameter
     global_access_token: str | None = None

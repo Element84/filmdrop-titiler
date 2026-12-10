@@ -1,11 +1,15 @@
 """Titiler.mosaic Models."""
 
 import re
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from stac_pydantic.api.search import ExtendedSearch
 from stac_pydantic.links import Link
+
+
+# "dynamic" stores the query and searches per tile; "snapshot" stores today's results
+StacQueryMode = Literal["dynamic", "snapshot"]
 
 
 class MosaicEntity(BaseModel):
@@ -13,6 +17,8 @@ class MosaicEntity(BaseModel):
 
     id: str
     links: list[Link]
+    # Set only for mosaics created from a STAC query; omitted otherwise
+    mode: StacQueryMode | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 # Regex to validate STAC query datetime strings as valid RFC3339 timestamps
@@ -39,6 +45,9 @@ class StacApiQueryRequestBody(ExtendedSearch):
     limit: int | None = 10
 
     max_items: int | None = None
+
+    # None means the server's configured default (TITILER_API_STAC_QUERY_DEFAULT_MODE)
+    mode: StacQueryMode | None = None
 
     filter: dict[str, Any] | None = None
 
