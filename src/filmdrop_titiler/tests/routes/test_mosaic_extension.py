@@ -466,6 +466,16 @@ def test_create_dynamic_on_dynamodb(app, monkeypatch, stac_search, dynamodb_tabl
     ]
 
     assert app.get(f"{MOSAICS}/{mosaic_id}").status_code == 200
+    mosaicjson = app.get(f"{MOSAICS}/{mosaic_id}/mosaicjson")
+    assert mosaicjson.status_code == 404
+    # found as a dynamic mosaic, not an unknown id
+    assert f"/mosaics/{mosaic_id}/query" in mosaicjson.json()["detail"]
+    # the numeric filter survives the round trip through DynamoDB
+    query = app.get(f"{MOSAICS}/{mosaic_id}/query").json()
+    assert query["filter"] == {
+        "op": "<",
+        "args": [{"property": "eo:cloud_cover"}, 10.5],
+    }
 
 
 def create_dynamic(app, **overrides) -> str:
@@ -549,6 +559,93 @@ def test_dynamic_tile_search_error(app, monkeypatch, stac_search):
 
     assert response.status_code == 500
     assert response.json()["detail"] == "Error: STAC Search error: boom"
+
+
+def link_rels(entity: dict) -> set[str]:
+    return {link["rel"] for link in entity["links"]}
+
+
+def test_dynamic_entity_has_mode_and_query_link_but_no_mosaicjson(app, stac_search):
+    stac_search()
+    created = app.post(
+        MOSAICS,
+        json=stac_query(mode="dynamic"),
+        headers={"Content-Type": STAC_QUERY_JSON},
+    ).json()
+    fetched = app.get(f"{MOSAICS}/{created['id']}").json()
+
+    for entity in (created, fetched):
+        assert entity["mode"] == "dynamic"
+        assert "query" in link_rels(entity)
+        assert "mosaicjson" not in link_rels(entity)
+        query_link = next(lnk for lnk in entity["links"] if lnk["rel"] == "query")
+        assert query_link["href"].endswith(f"/mosaics/{created['id']}/query")
+
+
+def test_snapshot_entity_has_no_query_link(app, stac_search, mosaic_id):
+    stac_search()
+    created = app.post(
+        MOSAICS,
+        json=stac_query(mode="snapshot"),
+        headers={"Content-Type": STAC_QUERY_JSON},
+    ).json()
+
+    assert "query" not in link_rels(created)
+    assert "mosaicjson" in link_rels(created)
+    # GET can't tell a snapshot from a URL mosaic, so neither reports a mode
+    for id_ in (created["id"], mosaic_id):
+        fetched = app.get(f"{MOSAICS}/{id_}").json()
+        assert "mode" not in fetched
+        assert "query" not in link_rels(fetched)
+        assert "mosaicjson" in link_rels(fetched)
+
+
+def test_dynamic_mosaicjson_is_not_found(app, stac_search):
+    stac_search()
+    mosaic_id = create_dynamic(app)
+
+    response = app.get(f"{MOSAICS}/{mosaic_id}/mosaicjson")
+
+    assert response.status_code == 404
+    assert f"/mosaics/{mosaic_id}/query" in response.json()["detail"]
+
+
+def test_dynamic_query_route_returns_stored_query(app, stac_search):
+    stac_search()
+    filters = {
+        "collections": ["sentinel-2-l2a"],
+        "datetime": "2026-01-01T00:00:00Z/..",
+        "filter": {"op": "<", "args": [{"property": "eo:cloud_cover"}, 10]},
+    }
+    mosaic_id = create_dynamic(app, **filters)
+
+    response = app.get(f"{MOSAICS}/{mosaic_id}/query")
+
+    assert response.status_code == 200, response.text
+    query = response.json()
+    assert query["mode"] == "dynamic"
+    assert query["stac_api_root"] == stac_query()["stac_api_root"]
+    for key, value in filters.items():
+        assert query[key] == value
+
+
+@pytest.mark.parametrize("kind", ["url-mosaic", "unknown-id"])
+def test_query_route_404s_without_a_dynamic_mosaic(app, mosaic_id, kind):
+    id_ = mosaic_id if kind == "url-mosaic" else str(uuid.uuid4())
+
+    assert app.get(f"{MOSAICS}/{id_}/query").status_code == 404
+
+
+def test_query_route_500s_on_unreadable_stored_query(app, stac_search, tmp_path):
+    stac_search()
+    mosaic_id = create_dynamic(app)
+    with gzip.open(tmp_path / f"{mosaic_id}.query.json.gz", "wt") as f:
+        json.dump({"format_version": 99, "query": "{}"}, f)
+
+    response = app.get(f"{MOSAICS}/{mosaic_id}/query")
+
+    assert response.status_code == 500
+    assert "format_version" in response.json()["detail"]
 
 
 @pytest.mark.parametrize(

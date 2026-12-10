@@ -293,12 +293,21 @@ class mosaicExtension(FactoryExtension):
                     Link(
                         rel="self", href=self_uri, type="application/json", title="Self"
                     ),
-                    Link(
-                        rel="mosaicjson",
-                        href=f"{self_uri}/mosaicjson",
-                        type="application/json",
-                        title="MosiacJSON",
-                    ),
+                ]
+                # a dynamic mosaic has no stored tiles, so no MosaicJSON (404)
+                + (
+                    []
+                    if mode == "dynamic"
+                    else [
+                        Link(
+                            rel="mosaicjson",
+                            href=f"{self_uri}/mosaicjson",
+                            type="application/json",
+                            title="MosiacJSON",
+                        )
+                    ]
+                )
+                + [
                     Link(
                         rel="tilejson",
                         href=f"{self_uri}/tilejson.json",
@@ -317,7 +326,19 @@ class mosaicExtension(FactoryExtension):
                         type="application/json",
                         title="WMTS",
                     ),
-                ],
+                ]
+                + (
+                    [
+                        Link(
+                            rel="query",
+                            href=f"{self_uri}/query",
+                            type="application/json",
+                            title="STAC query",
+                        )
+                    ]
+                    if mode == "dynamic"
+                    else []
+                ),
             )
 
         async def populate_mosaicjson(
@@ -569,8 +590,14 @@ class mosaicExtension(FactoryExtension):
             reader_params: DefaultDependency = Depends(factory.reader_dependency),
         ) -> MosaicEntity:
             self_uri = factory.url_for(request, "get_mosaic", mosaic_id=mosaic_id)
-            if await retrieve(mosaic_id, reader_params.as_dict(), env=env):
-                return mk_mosaic_entity(mosaic_id=mosaic_id, self_uri=self_uri)
+            if m := await retrieve(mosaic_id, reader_params.as_dict(), env=env):
+                # only dynamic mosaics record how they were created
+                mode: StacQueryMode | None = (
+                    "dynamic" if m.asset_type == STAC_QUERY_ASSET_TYPE else None
+                )
+                return mk_mosaic_entity(
+                    mosaic_id=mosaic_id, self_uri=self_uri, mode=mode
+                )
             else:
                 raise HTTPException(
                     HTTP_404_NOT_FOUND,
@@ -585,7 +612,9 @@ class mosaicExtension(FactoryExtension):
                     "description": "Return a MosaicJSON definition for the given ID."
                 },
                 404: {
-                    "description": "Mosaic resource for the given ID does not exist."
+                    "description": "No mosaic with the given ID, or it is a dynamic "
+                    "STAC query, which has no stored tiles (its query is at "
+                    "/mosaics/{mosaic_id}/query)."
                 },
             },
         )
@@ -597,12 +626,71 @@ class mosaicExtension(FactoryExtension):
             if m := await retrieve(
                 mosaic_id, reader_params.as_dict(), include_tiles=True, env=env
             ):
+                if m.asset_type == STAC_QUERY_ASSET_TYPE:
+                    raise HTTPException(
+                        HTTP_404_NOT_FOUND,
+                        f"Error: mosaic {mosaic_id} is a dynamic STAC query and "
+                        "has no stored tiles; see "
+                        f"/mosaics/{mosaic_id}/query for its query.",
+                    )
                 return m
             else:
                 raise HTTPException(
                     HTTP_404_NOT_FOUND,
                     "Error: mosaic with given ID does not exist.",
                 )
+
+        def read_query_sync(mosaic_uri: str) -> StacApiQueryRequestBody | None:
+            with factory.backend(mosaic_uri) as mosaic:
+                if mosaic.mosaic_def.asset_type != STAC_QUERY_ASSET_TYPE:
+                    return None
+                try:
+                    return read_query(mosaic)
+                except MosaicError as e:
+                    # the mosaic exists, so this is not the route's 404
+                    raise HTTPException(
+                        HTTP_500_INTERNAL_SERVER_ERROR,
+                        f"Error: could not read the stored STAC query: {e}",
+                    ) from e
+
+        @factory.router.get(
+            "/mosaics/{mosaic_id}/query",
+            response_model=StacApiQueryRequestBody,
+            response_model_exclude_none=True,
+            responses={
+                200: {"description": "Return the STAC query of a dynamic mosaic."},
+                404: {
+                    "description": "No mosaic with the given ID, or it is not a "
+                    "dynamic STAC query."
+                },
+            },
+        )
+        async def get_mosaic_query(mosaic_id: str) -> StacApiQueryRequestBody:
+            try:
+                query = await asyncio.wait_for(
+                    asyncio.get_running_loop().run_in_executor(
+                        None, read_query_sync, mk_src_path(mosaic_id)
+                    ),
+                    20,
+                )
+            except TimeoutError as e:
+                raise HTTPException(
+                    HTTP_500_INTERNAL_SERVER_ERROR,
+                    "Error: timeout retrieving mosaic from datastore.",
+                ) from e
+            except MosaicError:
+                query = None
+                exists = False
+            else:
+                exists = True
+            if query is None:
+                raise HTTPException(
+                    HTTP_404_NOT_FOUND,
+                    "Error: mosaic is not a dynamic STAC query."
+                    if exists
+                    else "Error: mosaic with given ID does not exist.",
+                )
+            return query
 
         # derived from cogeo.xyz
         @factory.router.get(
