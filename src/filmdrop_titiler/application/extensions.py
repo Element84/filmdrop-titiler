@@ -131,6 +131,9 @@ def configure_reader(
 
 @dataclass
 class mosaicExtension(FactoryExtension):
+    # Only this extension's routes can read STAC assets (via configure_reader), so the
+    # factory keeps its default layer dependency for TiTiler's built-in routes.
+    layer_dependency: type[DefaultDependency] = MosaicLayerParams
     default_max_items = 1000
 
     def register(self, factory: MosaicTilerFactory):  # type: ignore[override]
@@ -586,7 +589,7 @@ class mosaicExtension(FactoryExtension):
             tilesize: int = Query(512, gt=0, description="Tile size in pixels."),
             minzoom: int | None = Query(None, description="Overwrite default minzoom."),
             maxzoom: int | None = Query(None, description="Overwrite default maxzoom."),
-            layer_params: MosaicLayerParams = Depends(factory.layer_dependency),
+            layer_params: MosaicLayerParams = Depends(self.layer_dependency),
             dataset_params: DatasetParams = Depends(factory.dataset_dependency),
             render_params: ImageRenderingParams = Depends(factory.render_dependency),
             colormap: ColorMapType = Depends(factory.colormap_dependency),
@@ -702,7 +705,7 @@ class mosaicExtension(FactoryExtension):
                 ImageType | None,
                 "Output image type. Default is auto.",
             ] = None,
-            layer_params: MosaicLayerParams = Depends(factory.layer_dependency),
+            layer_params: MosaicLayerParams = Depends(self.layer_dependency),
             dataset_params: DatasetParams = Depends(factory.dataset_dependency),
             render_params: ImageRenderingParams = Depends(factory.render_dependency),
             colormap: ColorMapType = Depends(factory.colormap_dependency),
@@ -765,7 +768,7 @@ class mosaicExtension(FactoryExtension):
             ),
             minzoom: int | None = Query(None, description="Overwrite default minzoom."),
             maxzoom: int | None = Query(None, description="Overwrite default maxzoom."),
-            layer_params: MosaicLayerParams = Depends(factory.layer_dependency),
+            layer_params: MosaicLayerParams = Depends(self.layer_dependency),
             dataset_params: DatasetParams = Depends(factory.dataset_dependency),
             render_params: ImageRenderingParams = Depends(factory.render_dependency),
             colormap: ColorMapType = Depends(factory.colormap_dependency),

@@ -270,14 +270,29 @@ def _band_value(values: list[float], band: int, default: float) -> float:
     return values[band - 1] if band <= len(values) else default
 
 
+def _first_float(*values: Any, default: float) -> float:
+    """First non-null value as a float; STAC fields may be present but null."""
+    return next((float(v) for v in values if v is not None), default)
+
+
 def stac_scale_options(asset: dict) -> dict:
     """STACScaledReader options from STAC 1.1 asset/band or STAC 1.0 raster:bands fields."""
     bands = asset.get("bands") or asset.get("raster:bands") or [{}]
-    scale = asset.get("raster:scale", 1.0)
-    offset = asset.get("raster:offset", 0.0)
-    scales = [float(b.get("raster:scale", b.get("scale", scale))) for b in bands]
-    offsets = [float(b.get("raster:offset", b.get("offset", offset))) for b in bands]
-    nodata = asset.get("nodata", bands[0].get("nodata"))
+    scale = asset.get("raster:scale")
+    offset = asset.get("raster:offset")
+    scales = [
+        _first_float(b.get("raster:scale"), b.get("scale"), scale, default=1.0)
+        for b in bands
+    ]
+    offsets = [
+        _first_float(b.get("raster:offset"), b.get("offset"), offset, default=0.0)
+        for b in bands
+    ]
+    nodata = asset.get("nodata")
+    if nodata is None:
+        nodata = bands[0].get("nodata")
+    # STAC allows "nan", "inf" and "-inf" as strings
+    nodata = float(nodata) if nodata is not None else None
 
     options: dict = {"stac_nodata": nodata}
     if any(s != 1 for s in scales) or any(o != 0 for o in offsets):
