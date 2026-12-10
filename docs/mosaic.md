@@ -14,13 +14,24 @@ There are two kinds of mosaic:
 A multi-asset mosaic can render any of its items' assets at tile time, so one
 mosaic can serve true color, false color, a single band, etc.
 
+A mosaic created from a STAC API query also has a **mode**, independent of the
+kind above:
+
+| Mode | Stores | Tiles show | Refresh |
+| --- | --- | --- | --- |
+| `snapshot` | The results of one search (up to 1000 items) | The items found at creation | Create a new mosaic |
+| `dynamic` | The query only | The newest matching items for each tile, searched when the tile is requested | Automatic: new items show up at most 5 minutes later (the tile cache lifetime, configurable) and stay |
+
+See [Dynamic mosaics](#dynamic-mosaics).
+
 ## Endpoints
 
 | Method | Path | Description |
 | --- | --- | --- |
 | `POST` | `/mosaicjson/mosaics` | Create a mosaic; returns its ID and links (`Location` header points at it) |
 | `GET` | `/mosaicjson/mosaics/{id}` | Mosaic resource with links |
-| `GET` | `/mosaicjson/mosaics/{id}/mosaicjson` | Stored MosaicJSON document |
+| `GET` | `/mosaicjson/mosaics/{id}/mosaicjson` | Stored MosaicJSON document. `404` for a dynamic mosaic, which has no stored tiles |
+| `GET` | `/mosaicjson/mosaics/{id}/query` | A dynamic mosaic's stored STAC query (`404` for other mosaics) |
 | `GET` | `/mosaicjson/mosaics/{id}/tilejson.json` | TileJSON (default `tilesize=512`) |
 | `GET` | `/mosaicjson/mosaics/{id}/tiles/{z}/{x}/{y}[.{format}]` | Map tile (WebMercatorQuad, default `tilesize=256`) |
 | `GET` | `/mosaicjson/mosaics/{id}/WMTSCapabilities.xml` | OGC WMTS capabilities |
@@ -47,21 +58,25 @@ curl -X POST http://localhost:8000/mosaicjson/mosaics \
     "query": {"eo:cloud_cover": {"lt": 20}},
     "asset_name": "visual",
     "multi_asset": true,
-    "max_items": 50
+    "mode": "dynamic"
   }'
 ```
 
 | Field | Description |
 | --- | --- |
 | `stac_api_root` | STAC API to search (required) |
-| `collections`, `ids`, `bbox`, `intersects`, `datetime`, `query`, `filter` | Standard STAC API search parameters. A single `datetime` value is treated as an end date |
-| `max_items` | Maximum items to include; capped at 1000 |
-| `limit` | STAC API page size (default 100) |
+| `collections`, `ids`, `bbox`, `intersects`, `datetime`, `query`, `filter` | Standard STAC API search parameters. A single `datetime` value is treated as an end date. For dynamic mosaics, see [Where dynamic tiles are drawn](#where-dynamic-tiles-are-drawn) |
+| `mode` | `"snapshot"` or `"dynamic"`. When omitted, the server default applies (`TITILER_API_STAC_QUERY_DEFAULT_MODE`, currently `snapshot`). Always send it: the default may change |
+| `max_items` | Snapshot only: maximum items to include; capped at 1000. Dynamic mosaics ignore it and use the per-tile cap |
+| `limit` | STAC API page size for snapshot creation (default 10) |
 | `asset_name` | Asset used for zoom levels (read from the first item) and, for single-asset mosaics, the asset that is mosaicked. Defaults to `visual` |
 | `multi_asset` | Store the items so tiles can choose assets (see below). Default `false` |
 | `name`, `description`, `attribution`, `version` | MosaicJSON metadata |
 
-Items must have `Polygon` geometries; `MultiPolygon` items are rejected.
+The response includes `mode`. A dynamic mosaic's links include `rel="query"`
+instead of `rel="mosaicjson"`.
+
+Snapshot items must have `Polygon` geometries; `MultiPolygon` items are rejected.
 
 ### From COG URLs
 
@@ -112,7 +127,8 @@ curl "http://localhost:8000/mosaicjson/mosaics/$ID/tilejson.json?assets=red&asse
 ```
 
 Tiles with no imagery return `204 No Content`. Overlapping datasets are combined
-by taking the first valid pixel, in the order they are stored for the quadkey.
+by taking the first valid pixel, in the order they are stored for the quadkey
+(for dynamic mosaics: newest first).
 
 ### Scale and offset (`unscale`)
 
@@ -140,11 +156,11 @@ curl -o tile.png "http://localhost:8000/mosaicjson/mosaics/$ID/tiles/10/213/388.
 
 ![Multi-asset mosaic records](stac-multi-asset-records.png)
 
-At creation the STAC API is searched once. Each Item is reduced to what the
-reader needs (`id`, `collection`, `bbox`, `geometry`, datetime properties, and
-raster assets with `href`, `type`, `roles`, `bands`, `raster:bands`,
-`eo:bands`, `alternate`, `file:header_size`, `raster:scale`, `raster:offset`,
-`nodata`) and stored with the mosaic. Tile
+This section describes snapshot mode. At creation the STAC API is searched
+once. Each Item is reduced to what the reader needs (`id`, `collection`, `bbox`,
+`geometry`, datetime properties, and raster assets with `href`, `type`,
+`roles`, `bands`, `raster:bands`, `eo:bands`, `alternate`, `file:header_size`,
+`raster:scale`, `raster:offset`, `nodata`) and stored with the mosaic. Tile
 requests read only those stored records and the COGs; they never call the STAC
 API, so tiles keep working if the STAC API is slow, rate limited, or changes.
 
@@ -157,6 +173,7 @@ All records live in one table (partition key `mosaicId`, sort key `quadkey`):
 | `-1` | Metadata | Bounds, center, zooms, `quadkey_zoom`, `asset_type`, `layers.default_assets` |
 | e.g. `02310102` | Quadkey | `assets`: item keys covering that quadkey |
 | `item#{collection}/{id}` | Item | `item`: the slimmed Item as a JSON string (~7 KB for Earth Search v2 Sentinel-2) |
+| `query` | Query (dynamic mosaics only) | The stored STAC query; a dynamic mosaic has no quadkey or Item records |
 
 Each Item is stored once, however many quadkeys it covers. It is stored as a
 JSON string so floats are not converted to DynamoDB `Decimal`s.
@@ -167,9 +184,9 @@ mosaic ID is returned only after both writes succeed.
 ### File backend
 
 `{host}/{id}.json.gz` holds the MosaicJSON; Items go to the sidecar
-`{host}/{id}.items.json.gz` as `{item_key: item}`. This backend is used by the
-tests. Other backends (for example S3) are not supported for multi-asset
-mosaics.
+`{host}/{id}.items.json.gz` as `{item_key: item}`; a dynamic mosaic's query goes
+to `{host}/{id}.query.json.gz`. This backend is used by the tests. Other
+backends (for example S3) are not supported for multi-asset mosaics.
 
 ### Reading a tile
 
@@ -181,6 +198,74 @@ mosaics.
    requested assets' COGs.
 5. Mosaic the Items and render the image.
 
+## Dynamic mosaics
+
+A dynamic mosaic stores its STAC query instead of the query's results. Each tile
+request runs the query over the tile's area, newest first
+(`sortby=-properties.datetime`), takes at most
+`TITILER_API_STAC_QUERY_TILE_MAX_ITEMS` items (default 20), and draws them in that
+order, stopping once the tile is full. New items in the STAC API appear without
+creating a new mosaic.
+
+At creation:
+
+- The STAC API must declare sort support (conformance class
+  `item-search#sort`); otherwise creation fails with `400`.
+- One probe search over the query's area checks that the query matches something
+  and sets the zoom range from the first item's `asset_name`. Zero results is a
+  `500` ("STAC API Search returned no results."), as for snapshots.
+
+### Where dynamic tiles are drawn
+
+- **`intersects`** limits tiles to the geometry: tiles outside it return `204`
+  without searching, and TileJSON `bounds` are the geometry's extent.
+- **`bbox`** is only the starting view (typically a map client's viewport): tiles
+  anywhere run the query's other filters, and TileJSON `bounds` are the whole
+  world. To draw tiles only inside a box, send the box as an `intersects`
+  polygon.
+
+TileJSON `center` is always the middle of the query's area.
+
+### Zoom levels
+
+- Below the mosaic's `minzoom`, dynamic tiles return `204` without searching: a
+  low-zoom tile would need many items read far below their native resolution.
+- Above `maxzoom`, tiles still render, upsampled.
+- Map clients should respect TileJSON `minzoom` and `maxzoom` (in Leaflet,
+  `minNativeZoom` and `maxNativeZoom`), so they request no empty or upsampled tiles.
+
+### Freshness and caching
+
+Dynamic tiles, including empty `204` tiles, carry
+`Cache-Control: public, max-age=300` (`TITILER_API_STAC_QUERY_TILE_CACHECONTROL`),
+so a client sees a new item the next time it requests the tile, at most that
+long after the item is added. Map clients that keep loaded tiles in memory may
+not request a tile again until the view changes or the page reloads. Search
+results are not cached on the server. Other responses (TileJSON, metadata,
+snapshot tiles) use the app-wide `TITILER_API_CACHECONTROL`.
+
+Every uncached dynamic tile makes requests to the STAC API (opening the API, then
+one search). Consider per-client rate limits in front of the tiler.
+
+### Differences from snapshot mosaics
+
+For the same query, both modes render the same pixels inside the query's area
+until new items arrive, except:
+
+- **Order:** dynamic draws newest first; snapshot uses the STAC API's default order.
+- **Caps:** dynamic reads at most 20 items per tile (configurable); snapshot holds
+  at most 1000 items for the whole mosaic.
+- **Outside the query's area:** with `bbox`, dynamic draws matching items
+  anywhere; with `intersects`, nothing. Snapshot draws the whole footprint of
+  every item touching the area.
+- **TileJSON `bounds`:** the `intersects` geometry's extent (or the world, for
+  `bbox`) for dynamic; the results' extent for snapshot.
+- **Below `minzoom`:** dynamic returns `204`; snapshot renders every item under
+  the tile.
+- **Items missing `asset_name` (single-asset):** dynamic skips them; snapshot
+  creation fails. Dynamic creation still needs the newest item to have it.
+- **`max_items`:** ignored by dynamic.
+
 ## Configuration
 
 | Variable | Default | Description |
@@ -189,8 +274,11 @@ mosaics.
 | `TITILER_API_MOSAIC_BACKEND` | `file://` | `dynamodb://` or `file://` |
 | `TITILER_API_MOSAIC_HOST` | `/tmp` | DynamoDB: `{region}/{table}`; file: a directory |
 | `TITILER_API_MOSAIC_FORMAT` | `.json.gz` | File extension for file-based backends |
+| `TITILER_API_STAC_QUERY_DEFAULT_MODE` | `snapshot` | Mode for STAC-query mosaics created without `mode` |
+| `TITILER_API_STAC_QUERY_TILE_MAX_ITEMS` | `20` | Newest items searched per dynamic tile. Must cover a `minzoom` tile; raise it if dynamic tiles show gaps |
+| `TITILER_API_STAC_QUERY_TILE_CACHECONTROL` | `public, max-age=300` | `Cache-Control` for dynamic tiles (including `204`s): the longest a tile can lag behind new items |
 | `MOSAIC_CONCURRENCY` | rio-tiler `MAX_THREADS` | Threads used to read datasets per tile |
-| `MOSAIC_TILE_TIMEOUT` | `30` | Seconds before a tile request fails |
+| `MOSAIC_TILE_TIMEOUT` | `30` | Seconds before a tile request fails. On Lambda, keep it below the function and API Gateway timeouts so clients receive the tiler's error |
 | `COGEO_MOSAIC_CACHE_TTL` | `300` | Seconds metadata, quadkey and Item records are cached per process |
 | `COGEO_MOSAIC_CACHE_MAXSIZE` | `512` | Entries per cache |
 | `COGEO_MOSAIC_CACHE_DISABLE` | `false` | Disable these caches |
@@ -201,8 +289,13 @@ Creation time limits: STAC search 30 s, building the MosaicJSON 60 s, storing
 ## Limitations
 
 - Tiles use the WebMercatorQuad grid only.
-- Mosaics are snapshots: new items in the STAC API are not picked up.
-  Create a new mosaic to refresh.
+- Snapshot mosaics don't pick up new items in the STAC API; create a new mosaic
+  to refresh, or use a dynamic mosaic.
+- Dynamic: a `bbox` doesn't limit where tiles are drawn; use `intersects`.
+- Dynamic: tiles below `minzoom` are empty (`204`).
+- Multi-asset: a tile returns `404` if any of its items lacks a requested asset
+  (`asset_name` when `assets` isn't given). Snapshot creation checks only the
+  first item.
 - Zoom levels come from `asset_name` of the first item. Render assets with a
   coarser resolution than that asset (e.g. 20 m `scl` against 10 m `visual`)
   still use the same zoom range.
