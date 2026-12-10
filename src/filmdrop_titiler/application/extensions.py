@@ -59,6 +59,11 @@ from .items import (
     read_items,
     write_items,
 )
+from .render_deadline import (
+    RenderDeadlineExceeded,
+    deadline_from_now,
+    reader_with_deadline,
+)
 from .settings import ApiSettings
 from .stac_query import (
     InvalidStacQueryError,
@@ -344,8 +349,13 @@ class mosaicExtension(FactoryExtension):
             colormap: ColorMapType,
             reader_params: dict,
             env: dict,
+            deadline: float,
         ) -> tuple[bytes, Any, ImageType, list[tuple[str, float]]]:
-            """Create map tile from a COG."""
+            """Create map tile from a COG.
+
+            ``deadline`` (``time.monotonic()``) is when the request times out; past
+            it, no more assets are opened (see ``render_deadline``).
+            """
             with rasterio.Env(**env):
                 return _render_tile(
                     mosaic_uri,
@@ -359,6 +369,7 @@ class mosaicExtension(FactoryExtension):
                     render_params,
                     colormap,
                     reader_params,
+                    deadline,
                 )
 
         def _render_tile(
@@ -373,6 +384,7 @@ class mosaicExtension(FactoryExtension):
             render_params: dict,
             colormap: ColorMapType,
             reader_params: dict,
+            deadline: float,
         ) -> tuple[bytes, Any, ImageType, list[tuple[str, float]]]:
             timings = []
 
@@ -382,18 +394,29 @@ class mosaicExtension(FactoryExtension):
                 factory.backend(mosaic_uri) as src_dst,
             ):
                 configure_reader(src_dst, reader_params, layer_params, x, y, z)
+                # wrapped here, after configure_reader has chosen the reader for
+                # this mosaic type
+                src_dst.reader = reader_with_deadline(src_dst.reader, deadline)
                 mosaic_read = t.from_start
                 timings.append(("mosaicread", round(mosaic_read * 1000, 2)))
 
-                data, _ = src_dst.tile(
-                    x,
-                    y,
-                    z,
-                    threads=threads,
-                    tilesize=tilesize,
-                    **layer_params,
-                    **dataset_params,
-                )
+                try:
+                    data, _ = src_dst.tile(
+                        x,
+                        y,
+                        z,
+                        threads=threads,
+                        tilesize=tilesize,
+                        **layer_params,
+                        **dataset_params,
+                    )
+                except RenderDeadlineExceeded:
+                    # the route has already answered with a timeout error
+                    logger.warning(
+                        f"tile {z}/{x}/{y} of {mosaic_uri}: stopped reading assets "
+                        "after the request timed out"
+                    )
+                    raise
             timings.append(("dataread", round((t.elapsed - mosaic_read) * 1000, 2)))
 
             if not format:
@@ -617,6 +640,9 @@ class mosaicExtension(FactoryExtension):
         ):
             """Create map tile from a mosaic."""
 
+            timeout = int(os.getenv("MOSAIC_TILE_TIMEOUT", "30"))
+            # taken before submitting, so time queued for a worker thread counts
+            deadline = deadline_from_now(timeout)
             try:
                 (
                     content,
@@ -639,10 +665,13 @@ class mosaicExtension(FactoryExtension):
                         colormap,
                         reader_params.as_dict(),
                         env,
+                        deadline,
                     ),
-                    int(os.getenv("MOSAIC_TILE_TIMEOUT", "30")),
+                    timeout,
                 )
-            except TimeoutError as e:
+            except (TimeoutError, RenderDeadlineExceeded) as e:
+                # the deadline is taken just before wait_for starts its own clock,
+                # so a render can hit it a moment before wait_for times out
                 raise HTTPException(
                     HTTP_500_INTERNAL_SERVER_ERROR,
                     "Error: timeout executing rendering tile.",

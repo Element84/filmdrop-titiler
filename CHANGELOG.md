@@ -22,6 +22,9 @@ Notable changes to this project are documented here.
 - Overlapping mosaic requests no longer fail with `No GDAL environment exists`:
   `rasterio.Env` is entered on the worker thread doing the reads instead of
   being held on the event-loop thread across an `await`.
+- A tile request that times out no longer keeps its render running: once the
+  request's deadline (`MOSAIC_TILE_TIMEOUT`) has passed, the render opens no
+  more assets.
 
 ## [0.2.0-alpha.1] - 2026-10-13
 
