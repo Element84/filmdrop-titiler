@@ -19,6 +19,9 @@ Notable changes to this project are documented here.
 
 - Corrected the pytest test discovery path.
 - Replaced a deprecated Pydantic validator.
+- Overlapping mosaic requests no longer fail with `No GDAL environment exists`:
+  `rasterio.Env` is entered on the worker thread doing the reads instead of
+  being held on the event-loop thread across an `await`.
 
 ## [0.2.0-alpha.1] - 2026-10-13
 

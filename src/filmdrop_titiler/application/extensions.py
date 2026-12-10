@@ -139,7 +139,10 @@ class mosaicExtension(FactoryExtension):
 
     def register(self, factory: MosaicTilerFactory):  # type: ignore[override]
         async def retrieve(
-            mosaic_id: str, reader_params: dict, include_tiles: bool = False
+            mosaic_id: str,
+            reader_params: dict,
+            include_tiles: bool = False,
+            env: dict | None = None,
         ) -> MosaicJSON | None:
             mosaic_uri = mk_src_path(mosaic_id)
 
@@ -151,6 +154,7 @@ class mosaicExtension(FactoryExtension):
                         mosaic_uri,
                         reader_params,
                         include_tiles,
+                        env or {},
                     ),
                     20,
                 )
@@ -170,7 +174,7 @@ class mosaicExtension(FactoryExtension):
             items: dict[str, dict] | None = None,
         ) -> None:
             try:
-                existing = await retrieve(mosaic_id, env)
+                existing = await retrieve(mosaic_id, {}, env=env)
             except HTTPException:
                 raise
             except Exception:  # noqa
@@ -192,6 +196,7 @@ class mosaicExtension(FactoryExtension):
                         mosaicjson,
                         overwrite,
                         items,
+                        env,
                     ),
                     20,
                 )
@@ -285,26 +290,37 @@ class mosaicExtension(FactoryExtension):
                     "Error: media in Content-Type header is not supported.",
                 )
 
+        # Workers enter rasterio.Env themselves: it is per thread, so holding it on
+        # the event-loop thread across an await is shared by overlapping requests,
+        # and the first to leave removes it for the others ("No GDAL environment
+        # exists"). It also never reached the worker thread doing the reads.
         def mosaic_write(
             mosaic_uri: str,
             mosaicjson: MosaicJSON,
             overwrite: bool,
             items: dict[str, dict] | None,
+            env: dict,
         ) -> None:
-            with factory.backend(mosaic_uri, mosaic_def=mosaicjson) as mosaic:  # type: ignore[call-arg]
+            with (
+                rasterio.Env(**env),
+                factory.backend(mosaic_uri, mosaic_def=mosaicjson) as mosaic,  # type: ignore[call-arg]
+            ):
                 mosaic.write(overwrite=overwrite)
                 # after write(), whose overwrite deletes every record of the mosaic
                 if items:
                     write_items(mosaic, items)
 
         def read_mosaicjson_sync(
-            mosaic_uri: str, reader_params: dict, include_tiles: bool
+            mosaic_uri: str, reader_params: dict, include_tiles: bool, env: dict
         ) -> MosaicJSON:
-            with factory.backend(
-                mosaic_uri,
-                reader=factory.dataset_reader,
-                reader_options={**reader_params},
-            ) as mosaic:
+            with (
+                rasterio.Env(**env),
+                factory.backend(
+                    mosaic_uri,
+                    reader=factory.dataset_reader,
+                    reader_options={**reader_params},
+                ) as mosaic,
+            ):
                 mosaicjson = mosaic.mosaic_def
                 if include_tiles and isinstance(mosaic, DynamoDBBackend):
                     keys = (
@@ -327,8 +343,37 @@ class mosaicExtension(FactoryExtension):
             render_params: dict,
             colormap: ColorMapType,
             reader_params: dict,
+            env: dict,
         ) -> tuple[bytes, Any, ImageType, list[tuple[str, float]]]:
             """Create map tile from a COG."""
+            with rasterio.Env(**env):
+                return _render_tile(
+                    mosaic_uri,
+                    z,
+                    x,
+                    y,
+                    tilesize,
+                    format,
+                    layer_params,
+                    dataset_params,
+                    render_params,
+                    colormap,
+                    reader_params,
+                )
+
+        def _render_tile(
+            mosaic_uri: str,
+            z: int,
+            x: int,
+            y: int,
+            tilesize: int,
+            format: ImageType | None,
+            layer_params: dict,
+            dataset_params: dict,
+            render_params: dict,
+            colormap: ColorMapType,
+            reader_params: dict,
+        ) -> tuple[bytes, Any, ImageType, list[tuple[str, float]]]:
             timings = []
 
             threads = int(os.getenv("MOSAIC_CONCURRENCY", MAX_THREADS))
@@ -393,14 +438,13 @@ class mosaicExtension(FactoryExtension):
             reader_params: DefaultDependency = Depends(factory.reader_dependency),
         ) -> MosaicEntity:
             self_uri = factory.url_for(request, "get_mosaic", mosaic_id=mosaic_id)
-            with rasterio.Env(**env):
-                if await retrieve(mosaic_id, reader_params.as_dict()):
-                    return mk_mosaic_entity(mosaic_id=mosaic_id, self_uri=self_uri)
-                else:
-                    raise HTTPException(
-                        HTTP_404_NOT_FOUND,
-                        "Error: mosaic with given ID does not exist.",
-                    )
+            if await retrieve(mosaic_id, reader_params.as_dict(), env=env):
+                return mk_mosaic_entity(mosaic_id=mosaic_id, self_uri=self_uri)
+            else:
+                raise HTTPException(
+                    HTTP_404_NOT_FOUND,
+                    "Error: mosaic with given ID does not exist.",
+                )
 
         @factory.router.get(
             "/mosaics/{mosaic_id}/mosaicjson",
@@ -419,16 +463,15 @@ class mosaicExtension(FactoryExtension):
             env: dict = Depends(factory.environment_dependency),
             reader_params: DefaultDependency = Depends(factory.reader_dependency),
         ) -> MosaicJSON:
-            with rasterio.Env(**env):
-                if m := await retrieve(
-                    mosaic_id, reader_params.as_dict(), include_tiles=True
-                ):
-                    return m
-                else:
-                    raise HTTPException(
-                        HTTP_404_NOT_FOUND,
-                        "Error: mosaic with given ID does not exist.",
-                    )
+            if m := await retrieve(
+                mosaic_id, reader_params.as_dict(), include_tiles=True, env=env
+            ):
+                return m
+            else:
+                raise HTTPException(
+                    HTTP_404_NOT_FOUND,
+                    "Error: mosaic with given ID does not exist.",
+                )
 
         # derived from cogeo.xyz
         @factory.router.get(
@@ -481,26 +524,27 @@ class mosaicExtension(FactoryExtension):
             qs = urlencode(q)
             tiles_url += f"?{qs}"
 
-            with rasterio.Env(**env):
-                if mosaicjson := await retrieve(mosaic_id, reader_params.as_dict()):
-                    center = mosaicjson.center
-                    bounds = list(mosaicjson.bounds)
-                    if center is not None and minzoom is not None:
-                        center_x, center_y, _ = center
-                        center = (center_x, center_y, minzoom)
-                    return TileJSON(
-                        bounds=bounds,
-                        center=center,
-                        minzoom=minzoom if minzoom is not None else mosaicjson.minzoom,
-                        maxzoom=maxzoom if maxzoom is not None else mosaicjson.maxzoom,
-                        name=mosaic_id,
-                        tiles=[tiles_url],
-                    )
-                else:
-                    raise HTTPException(
-                        HTTP_404_NOT_FOUND,
-                        "Error: mosaic with given ID does not exist.",
-                    )
+            if mosaicjson := await retrieve(
+                mosaic_id, reader_params.as_dict(), env=env
+            ):
+                center = mosaicjson.center
+                bounds = list(mosaicjson.bounds)
+                if center is not None and minzoom is not None:
+                    center_x, center_y, _ = center
+                    center = (center_x, center_y, minzoom)
+                return TileJSON(
+                    bounds=bounds,
+                    center=center,
+                    minzoom=minzoom if minzoom is not None else mosaicjson.minzoom,
+                    maxzoom=maxzoom if maxzoom is not None else mosaicjson.maxzoom,
+                    name=mosaic_id,
+                    tiles=[tiles_url],
+                )
+            else:
+                raise HTTPException(
+                    HTTP_404_NOT_FOUND,
+                    "Error: mosaic with given ID does not exist.",
+                )
 
         @factory.router.post(
             "/mosaics",
@@ -530,10 +574,7 @@ class mosaicExtension(FactoryExtension):
 
             # duplicate IDs are unlikely to exist, but handle it just to be safe
             try:
-                with rasterio.Env(**env):
-                    await store(
-                        mosaic_id, mosaicjson, env, overwrite=False, items=items
-                    )
+                await store(mosaic_id, mosaicjson, env, overwrite=False, items=items)
             except StoreException as e:
                 raise HTTPException(
                     HTTP_409_CONFLICT, "Error: mosaic with given ID already exists"
@@ -577,30 +618,30 @@ class mosaicExtension(FactoryExtension):
             """Create map tile from a mosaic."""
 
             try:
-                with rasterio.Env(**env):
-                    (
-                        content,
-                        data_assets,
-                        img_format,
-                        timings,
-                    ) = await asyncio.wait_for(
-                        asyncio.get_running_loop().run_in_executor(
-                            None,  # executor
-                            render_tile,  # func
-                            mk_src_path(mosaic_id),
-                            z,
-                            x,
-                            y,
-                            tilesize,
-                            format,
-                            layer_params.as_dict(),
-                            dataset_params.as_dict(),
-                            render_params.as_dict(),
-                            colormap,
-                            reader_params.as_dict(),
-                        ),
-                        int(os.getenv("MOSAIC_TILE_TIMEOUT", "30")),
-                    )
+                (
+                    content,
+                    data_assets,
+                    img_format,
+                    timings,
+                ) = await asyncio.wait_for(
+                    asyncio.get_running_loop().run_in_executor(
+                        None,  # executor
+                        render_tile,  # func
+                        mk_src_path(mosaic_id),
+                        z,
+                        x,
+                        y,
+                        tilesize,
+                        format,
+                        layer_params.as_dict(),
+                        dataset_params.as_dict(),
+                        render_params.as_dict(),
+                        colormap,
+                        reader_params.as_dict(),
+                        env,
+                    ),
+                    int(os.getenv("MOSAIC_TILE_TIMEOUT", "30")),
+                )
             except TimeoutError as e:
                 raise HTTPException(
                     HTTP_500_INTERNAL_SERVER_ERROR,
