@@ -12,7 +12,7 @@ import pytest
 import rasterio
 from cogeo_mosaic.mosaic import MosaicJSON
 
-from filmdrop_titiler.application import extensions
+from filmdrop_titiler.application import stac_query as stac_query_module
 
 MOSAICS = "/mosaicjson/mosaics"
 URLS_JSON = "application/vnd.titiler.urls+json"
@@ -116,7 +116,7 @@ def stac_search(monkeypatch, cog):
                 captured.update(kwargs)
                 return FakeSearch()
 
-        monkeypatch.setattr(extensions, "Client", FakeClient)
+        monkeypatch.setattr(stac_query_module, "Client", FakeClient)
         return captured
 
     return install
@@ -254,7 +254,7 @@ def test_create_from_stac_query_errors(
                 raise search_result
             return iter(search_result)
 
-    monkeypatch.setattr(extensions, "Client", FakeClient)
+    monkeypatch.setattr(stac_query_module, "Client", FakeClient)
 
     response = app.post(
         MOSAICS,

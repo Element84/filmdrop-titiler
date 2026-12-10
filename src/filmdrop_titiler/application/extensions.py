@@ -3,7 +3,6 @@ import logging
 import os
 import uuid
 from dataclasses import dataclass
-from functools import partial
 from typing import Annotated, Any
 from urllib.parse import urlencode
 
@@ -14,7 +13,6 @@ from cogeo_mosaic.errors import MosaicError
 from cogeo_mosaic.mosaic import MosaicJSON
 from fastapi import Depends, Header, HTTPException, Path, Query
 from pydantic import AfterValidator
-from pystac_client import Client
 from rio_tiler.constants import MAX_THREADS
 from rio_tiler.io import Reader, STACReader
 from rio_tiler.types import ColorMapType
@@ -58,12 +56,15 @@ from .items import (
     ITEM_QUADKEY_PREFIX,
     STAC_ITEM_KEY_ASSET_TYPE,
     StoredItemSTACReader,
-    item_key,
     read_items,
-    slim_item,
     write_items,
 )
 from .settings import ApiSettings
+from .stac_query import (
+    InvalidStacQueryError,
+    StacQueryError,
+    mosaicjson_from_stac_api_query,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -200,134 +201,6 @@ class mosaicExtension(FactoryExtension):
                     "Error: timeout storing mosaic in datastore",
                 ) from e
 
-        # todo: make this safer in case visual doesn't exist
-        # how to handle others?
-        # support for selection by role?
-        def asset_href(feature: dict, asset_name: str) -> str:
-            if href := feature.get("assets", {}).get(asset_name, {}).get("href"):
-                return href
-            else:
-                raise ValueError(f"Asset with name '{asset_name}' could not be found.")
-
-        def extract_mosaicjson_from_features(
-            features: list[dict], asset_name: str, multi_asset: bool
-        ) -> tuple[MosaicJSON, dict[str, dict] | None] | None:
-            if features:
-                try:
-                    with Reader(asset_href(features[0], asset_name)) as cog:
-                        minzoom = cog.minzoom
-                        maxzoom = cog.maxzoom
-                    if multi_asset:
-                        mosaicjson = MosaicJSON.from_features(
-                            features,
-                            minzoom=minzoom,
-                            maxzoom=maxzoom,
-                            accessor=item_key,
-                            asset_type=STAC_ITEM_KEY_ASSET_TYPE,
-                            layers={"default_assets": [asset_name]},
-                        )
-                        items = {item_key(f): slim_item(f) for f in features}
-                        return mosaicjson, items
-                    mosaicjson = MosaicJSON.from_features(
-                        features,
-                        minzoom=minzoom,
-                        maxzoom=maxzoom,
-                        accessor=partial(asset_href, asset_name=asset_name),
-                    )
-                    return mosaicjson, None
-
-                # when Item geometry is a MultiPolygon (instead of a Polygon), supermercado raises
-                # handle error "local variable 'x' referenced before assignment"
-                # supermercado/burntiles.py ", line 38, in _feature_extrema
-                # as this method only handles Polygon, LineString, and Point :grimace:
-                # https://github.com/mapbox/supermercado/issues/47
-                except UnboundLocalError as e:
-                    raise ValueError(
-                        "STAC Items likely have MultiPolygon geometry, and only Polygon is supported."
-                    ) from e
-                except Exception as e:
-                    raise RuntimeError(
-                        f"Error extracting mosaic data from results: {e}"
-                    ) from e
-            else:
-                return None
-
-        async def mosaicjson_from_stac_api_query(
-            req: StacApiQueryRequestBody,
-        ) -> tuple[MosaicJSON, dict[str, dict] | None]:
-            """Create a mosaic for the given parameters"""
-
-            if not req.stac_api_root:
-                raise HTTPException(
-                    HTTP_400_BAD_REQUEST,
-                    "Error: stac_api_root field must be non-empty.",
-                )
-
-            try:
-                try:
-                    features = await asyncio.wait_for(
-                        asyncio.get_running_loop().run_in_executor(
-                            None,
-                            execute_stac_search,
-                            req,  # executor  # func
-                        ),
-                        30,
-                    )
-                except TimeoutError as e:
-                    raise HTTPException(
-                        HTTP_500_INTERNAL_SERVER_ERROR,
-                        "Error: timeout executing STAC API search.",
-                    ) from e
-                except TooManyResultsException as e:
-                    raise HTTPException(
-                        HTTP_400_BAD_REQUEST,
-                        f"Error: too many results from STAC API Search: {e}",
-                    ) from e
-
-                if not features:
-                    raise HTTPException(
-                        HTTP_500_INTERNAL_SERVER_ERROR,
-                        "Error: STAC API Search returned no results.",
-                    )
-
-                try:
-                    extracted = await asyncio.wait_for(
-                        asyncio.get_running_loop().run_in_executor(
-                            None,
-                            extract_mosaicjson_from_features,
-                            features,
-                            req.asset_name if req.asset_name else "visual",
-                            req.multi_asset,
-                        ),
-                        60,  # todo: how much time should/can it take?
-                    )
-                except TimeoutError as e:
-                    raise HTTPException(
-                        HTTP_500_INTERNAL_SERVER_ERROR,
-                        "Error: timeout reading a COG asset and generating MosaicJSON definition",
-                    ) from e
-
-                if extracted is None:
-                    raise HTTPException(
-                        HTTP_500_INTERNAL_SERVER_ERROR,
-                        "Error: could not extract mosaic data",
-                    )
-                mosaicjson, items = extracted
-
-                mosaicjson.name = req.name
-                mosaicjson.description = req.description
-                mosaicjson.attribution = req.attribution
-                mosaicjson.version = req.version if req.version else "0.0.1"
-
-                return mosaicjson, items
-
-            except HTTPException:
-                raise
-            except Exception as e:
-                raise HTTPException(
-                    HTTP_500_INTERNAL_SERVER_ERROR, f"Error: {e}"
-                ) from e
-
         def mk_src_path(mosaic_id: str) -> str:
             settings = ApiSettings()
             if settings.mosaic_backend == "dynamodb://":
@@ -391,9 +264,21 @@ class mosaicExtension(FactoryExtension):
                 mosaicjson = await mosaicjson_from_urls(UrisRequestBody(**body_json))
                 return mosaicjson, None
             elif content_type == "application/vnd.titiler.stac-api-query+json":
-                return await mosaicjson_from_stac_api_query(
-                    StacApiQueryRequestBody(**body_json)
-                )
+                try:
+                    return await mosaicjson_from_stac_api_query(
+                        StacApiQueryRequestBody(**body_json), self.default_max_items
+                    )
+                except TooManyResultsException as e:
+                    raise HTTPException(
+                        HTTP_400_BAD_REQUEST,
+                        f"Error: too many results from STAC API Search: {e}",
+                    ) from e
+                except InvalidStacQueryError as e:
+                    raise HTTPException(HTTP_400_BAD_REQUEST, f"Error: {e}") from e
+                except StacQueryError as e:
+                    raise HTTPException(
+                        HTTP_500_INTERNAL_SERVER_ERROR, f"Error: {e}"
+                    ) from e
             else:
                 raise HTTPException(
                     HTTP_415_UNSUPPORTED_MEDIA_TYPE,
@@ -411,29 +296,6 @@ class mosaicExtension(FactoryExtension):
                 # after write(), whose overwrite deletes every record of the mosaic
                 if items:
                     write_items(mosaic, items)
-
-        def execute_stac_search(mosaic_request: StacApiQueryRequestBody) -> list[dict]:
-            try:
-                search_result = Client.open(mosaic_request.stac_api_root).search(
-                    ids=mosaic_request.ids,
-                    collections=mosaic_request.collections,
-                    datetime=mosaic_request.datetime,
-                    bbox=mosaic_request.bbox,
-                    intersects=mosaic_request.intersects,
-                    query=mosaic_request.query,
-                    filter=mosaic_request.filter,
-                    max_items=mosaic_request.max_items
-                    if mosaic_request.max_items
-                    and mosaic_request.max_items < self.default_max_items
-                    else self.default_max_items,
-                    limit=mosaic_request.limit if mosaic_request.limit else 100,
-                )
-
-                return list(search_result.items_as_dicts())
-            except TooManyResultsException:
-                raise
-            except Exception as e:
-                raise RuntimeError(f"STAC Search error: {e}") from e
 
         def read_mosaicjson_sync(
             mosaic_uri: str, reader_params: dict, include_tiles: bool

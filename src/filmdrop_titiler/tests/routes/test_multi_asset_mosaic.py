@@ -10,7 +10,7 @@ import pytest
 import rasterio
 from rasterio.transform import from_bounds
 
-from filmdrop_titiler.application import extensions
+from filmdrop_titiler.application import stac_query
 
 BOUNDS = (-105.0, 39.0, -104.9, 39.1)
 STAC_QUERY_TYPE = "application/vnd.titiler.stac-api-query+json"
@@ -91,7 +91,7 @@ def stac_search(monkeypatch, tmp_path, stac_item):
         def search(self, **_kwargs):
             return FakeSearch()
 
-    monkeypatch.setattr(extensions, "Client", FakeClient)
+    monkeypatch.setattr(stac_query, "Client", FakeClient)
 
 
 def create_mosaic(app, multi_asset: bool) -> str:
