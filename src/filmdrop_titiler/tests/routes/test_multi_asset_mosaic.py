@@ -4,6 +4,7 @@ import json
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+import boto3
 import morecantile
 import numpy as np
 import pytest
@@ -11,6 +12,7 @@ import rasterio
 from rasterio.transform import from_bounds
 
 from filmdrop_titiler.application import stac_query
+from filmdrop_titiler.application.items import stac_scale_options
 
 BOUNDS = (-105.0, 39.0, -104.9, 39.1)
 STAC_QUERY_TYPE = "application/vnd.titiler.stac-api-query+json"
@@ -155,17 +157,10 @@ def test_multi_asset_mosaic_stores_slim_items(app, stac_search, tmp_path):
     }
 
 
-def test_multi_asset_mosaic_tiles_do_not_fetch_items(app, stac_search, tmp_path):
-    mosaic_id = create_mosaic(app, multi_asset=True)
-    tile = center_tile(app, mosaic_id)
-    (tmp_path / "item.json").unlink()
-
-    response = app.get(tile_url(mosaic_id, tile), params={"assets": "red"})
-    assert response.status_code == 200, response.text
-    assert read_npy(response.content)[0].max() == 10
-
-
-def test_unscale_applies_stac_scale_and_offset(app, stac_search):
+def test_unscale_applies_stac_scale_and_offset(app, stac_search, stac_item):
+    # STAC fields may be present but null; they must fall back to the defaults
+    stac_item["assets"]["blue"].update({"raster:scale": None, "raster:offset": None})
+    stac_item["assets"]["blue"]["raster:bands"] = [{"scale": None, "offset": None}]
     mosaic_id = create_mosaic(app, multi_asset=True)
     url = tile_url(mosaic_id, center_tile(app, mosaic_id))
 
@@ -180,7 +175,7 @@ def test_unscale_applies_stac_scale_and_offset(app, stac_search):
     assert np.allclose(first_band({"assets": "red", "unscale": True}), -0.099)
     # STAC 1.0 raster:bands scale/offset: 20 * 0.5 + 1
     assert np.allclose(first_band({"assets": "green", "unscale": True}), 11)
-    # no STAC scale/offset
+    # null STAC scale/offset: scale 1, offset 0
     assert np.allclose(first_band({"assets": "blue", "unscale": True}), 30)
     assert first_band({"assets": "red"}).max() == 10
     assert np.allclose(
@@ -221,9 +216,12 @@ def test_item_url_mosaicjson_still_reads_items(app, stac_search, stac_item):
 
 
 @pytest.mark.parametrize("mode", ["snapshot", "dynamic"])
-def test_multi_asset_mosaic_tile_selects_assets(app, stac_search, mode):
+def test_multi_asset_mosaic_tile_selects_assets(app, stac_search, tmp_path, mode):
     mosaic_id = create_mosaic(app, multi_asset=True, mode=mode)
     tile = center_tile(app, mosaic_id)
+    # tiles read the stored (snapshot) or searched (dynamic) items, never the
+    # item's own URL
+    (tmp_path / "item.json").unlink()
 
     default = app.get(tile_url(mosaic_id, tile))
     assert default.status_code == 200, default.text
@@ -297,3 +295,58 @@ def test_dynamic_single_asset_mosaic_rejects_assets(app, stac_search):
     response = app.get(tile_url(mosaic_id, tile), params={"assets": "red"})
     assert response.status_code == 400
     assert "multi-asset" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "asset, expected",
+    [
+        # null asset-level values fall through to the band values
+        (
+            {
+                "raster:scale": None,
+                "raster:offset": None,
+                "nodata": None,
+                "bands": [{"raster:scale": 2, "raster:offset": None, "nodata": 5}],
+            },
+            {"stac_nodata": 5.0, "stac_scales": [2.0], "stac_offsets": [0.0]},
+        ),
+        # null everywhere: defaults, so nothing to unscale
+        (
+            {"raster:scale": None, "raster:bands": [{"scale": None, "offset": None}]},
+            {"stac_nodata": None},
+        ),
+        # STAC allows "nan", "inf" and "-inf" as nodata strings
+        ({"nodata": "-inf"}, {"stac_nodata": float("-inf")}),
+    ],
+    ids=["null-asset-uses-band", "null-everywhere", "string-nodata"],
+)
+def test_stac_scale_options_handles_null_and_string_fields(asset, expected):
+    assert stac_scale_options(asset) == expected
+
+
+def test_multi_asset_mosaic_on_dynamodb(app, monkeypatch, stac_search, dynamodb_table):
+    monkeypatch.setenv("TITILER_API_MOSAIC_BACKEND", "dynamodb://")
+    monkeypatch.setenv("TITILER_API_MOSAIC_HOST", dynamodb_table)
+    mosaic_id = create_mosaic(app, multi_asset=True)
+
+    region, table = dynamodb_table.split("/")
+    records = (
+        boto3.resource("dynamodb", region_name=region).Table(table).scan()["Items"]
+    )
+    item_records = [
+        r
+        for r in records
+        if r["mosaicId"] == mosaic_id and r["quadkey"].startswith("item#")
+    ]
+    assert [r["quadkey"] for r in item_records] == ["item#test/item"]
+    # stored as a JSON string, so floats aren't turned into Decimals
+    assert json.loads(item_records[0]["item"])["assets"]["red"]["raster:scale"] == (
+        0.0001
+    )
+
+    # tiles read the item back from DynamoDB
+    response = app.get(
+        tile_url(mosaic_id, center_tile(app, mosaic_id)), params={"assets": "green"}
+    )
+    assert response.status_code == 200, response.text
+    assert read_npy(response.content)[0].max() == 20

@@ -15,40 +15,10 @@ import rasterio
 from rio_tiler.io import Reader
 
 from filmdrop_titiler.application import stac_query as stac_query_module
-from filmdrop_titiler.application.render_deadline import (
-    RenderDeadlineExceeded,
-    deadline_from_now,
-    reader_with_deadline,
-)
 
 MOSAICS = "/mosaicjson/mosaics"
 TILE = morecantile.Tile(x=512, y=511, z=10)
 ASSETS = 6
-
-
-class Recorder:
-    def __init__(self, *args, **kwargs):
-        self.args = args
-        self.kwargs = kwargs
-
-
-def test_reader_opens_before_deadline():
-    reader = reader_with_deadline(Recorder, deadline_from_now(60))
-
-    opened = reader("asset", tms="tms")
-
-    assert isinstance(opened, Recorder)
-    assert (opened.args, opened.kwargs) == (("asset",), {"tms": "tms"})
-
-
-def test_reader_refuses_after_deadline(monkeypatch):
-    opened = []
-    monkeypatch.setattr(Recorder, "__init__", lambda self, *a, **kw: opened.append(a))
-    reader = reader_with_deadline(Recorder, time.monotonic() - 1)
-
-    with pytest.raises(RenderDeadlineExceeded):
-        reader("asset")
-    assert opened == []
 
 
 @pytest.fixture

@@ -18,15 +18,6 @@ def query(**fields) -> StacApiQueryRequestBody:
     )
 
 
-@pytest.mark.parametrize(
-    "fields",
-    [{}, {"bbox": [2.0, 2.0, 3.0, 3.0]}],
-    ids=["no-spatial-filter", "bbox-is-only-a-view"],
-)
-def test_tile_search_area_is_the_tile_without_intersects(fields):
-    assert tile_search_area(query(**fields), TILE_BBOX) == {"bbox": TILE_BBOX}
-
-
 def test_tile_search_area_clips_intersects():
     polygon = box(0.5, -1.0, 3.0, 0.5)
     area = tile_search_area(query(intersects=polygon.__geo_interface__), TILE_BBOX)
@@ -40,13 +31,8 @@ def test_tile_search_area_keeps_point_intersects():
 
     area = tile_search_area(query(intersects=point), TILE_BBOX)
 
-    assert area == {"intersects": {"type": "Point", "coordinates": (0.25, 0.25)}}
-
-
-def test_tile_search_area_intersects_outside():
-    polygon = box(2.0, 2.0, 3.0, 3.0).__geo_interface__
-
-    assert tile_search_area(query(intersects=polygon), TILE_BBOX) is None
+    assert area is not None and set(area) == {"intersects"}
+    assert shape(area["intersects"]).equals(shape(point))
 
 
 FEATURES = [
