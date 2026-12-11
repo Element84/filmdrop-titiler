@@ -148,7 +148,9 @@ if api_settings.cors_origins:
 
 app.add_middleware(
     CompressionMiddleware,
-    minimum_size=0,
+    # not 0: an empty body would be gzipped to 20 bytes, and a 204 with a body
+    # is invalid HTTP (uvicorn's h11 refuses it and drops the connection)
+    minimum_size=1,
     exclude_mediatype={
         "image/jpeg",
         "image/jpg",

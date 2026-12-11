@@ -15,6 +15,8 @@ It uses a specific versioned release of TiTiler and is designed to be
 - **AWS Lambda Ready**: Optimized for serverless deployment with Mangum adapter
 - **Cloud Optimized GeoTIFF (COG) Support**: Serve tiles from COG files
 - **STAC Support**: Work with SpatioTemporal Asset Catalog items
+- **Dynamic STAC-query mosaics**: Tiles show the newest items matching a stored
+  query, without rebuilding the mosaic (see [docs/mosaic.md](docs/mosaic.md))
 - **Versioned TiTiler**: Uses specific TiTiler version for reproducible deployments
 
 ## Installation
@@ -63,6 +65,8 @@ The following endpoints are available:
 
 - `/cog` - Cloud Optimized GeoTIFF tiler endpoints
 - `/stac` - STAC item tiler endpoints
+- `/mosaicjson` - Stored mosaics built from COGs or STAC API queries; see
+  [docs/mosaic.md](docs/mosaic.md)
 - `/algorithms` - Image processing algorithms
 - `/tms` - TileMatrixSet endpoints
 - `/healthz` - Health check endpoint
@@ -147,11 +151,14 @@ The package is designed to be deployed as an AWS Lambda function. The
 
 #### Environment Variables
 
-- `TITILER_ROOT_PATH` - API root path (default: "")
-- `TITILER_CORS_ORIGINS` - CORS origins (default: "*")
-- `TITILER_CORS_ALLOW_METHODS` - CORS methods (default: "GET,POST")
-- `TITILER_CACHECONTROL` - Cache control header (default: "public, max-age=3600")
-- `TITILER_DEBUG` - Debug mode (default: false)
+- `TITILER_API_ROOT_PATH` - API root path (default: "")
+- `TITILER_API_CORS_ORIGINS` - CORS origins (default: "*")
+- `TITILER_API_CORS_ALLOW_METHODS` - CORS methods (default: "GET,POST")
+- `TITILER_API_CACHECONTROL` - Cache control header (default: "public, max-age=3600")
+- `TITILER_API_DEBUG` - Debug mode (default: false)
+
+Mosaic settings, including those for dynamic STAC-query mosaics, are listed in
+[docs/mosaic.md](docs/mosaic.md#configuration).
 
 ### Terraform Integration
 
@@ -170,7 +177,7 @@ resource "aws_lambda_function" "titiler" {
 
   environment {
     variables = {
-      TITILER_ROOT_PATH = "/tiles"
+      TITILER_API_ROOT_PATH = "/tiles"
     }
   }
 }

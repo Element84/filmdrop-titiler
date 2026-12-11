@@ -20,6 +20,8 @@
 
 """Titiler API settings."""
 
+from typing import Literal
+
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -58,6 +60,18 @@ class ApiSettings(BaseSettings):
     mosaic_backend: str = "file://"
     mosaic_host: str = "/tmp"
     mosaic_format: str = ".json.gz"
+
+    # Mode for STAC-query mosaics whose request omits `mode`
+    stac_query_default_mode: Literal["dynamic", "snapshot"] = "snapshot"
+    # Most items a dynamic mosaic searches for per tile, newest first. Tiles stop
+    # reading once filled, so this bounds the search response size and how many
+    # COGs a tile that never fills reads (e.g. at the edge of the data). Tiles
+    # below minzoom aren't rendered, so it must cover a minzoom tile: in Sentinel-2
+    # samples, footprints covered z8 tiles with 6-15 of the newest items.
+    stac_query_tile_max_items: int = 20
+    # Cache-Control for dynamic mosaics' tiles (including empty 204 tiles): the
+    # longest a cached tile can lag behind new items in the STAC API
+    stac_query_tile_cachecontrol: str = "public, max-age=300"
 
     # an API key required to access any endpoint, passed via the ?access_token= query parameter
     global_access_token: str | None = None
